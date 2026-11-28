@@ -10,13 +10,42 @@
  * 外部 AI agent 的应用内确认弹窗（仅 AI 构建挂载）。agent 请求关键操作时
  * 发送 confirm 命令；此处展示请求内容（带 aiId 时聚光目标控件），用户点
  * 「确认」后才继续——agent 永远拿不到无声的 yes。
+ *
+ * Also renders the RUN-MODE question (2026-11-04): before a presentable task
+ * the backend asks 前台展示 / 后台处理. Both dialogs share this host; the
+ * choice dialog auto-falls back to 后台处理 when left unanswered.
+ * 同时承载「运行方式」提问（前台展示/后台处理）——两种弹窗共用本宿主；
+ * 未作答时选择弹窗自动按后台处理收尾。
  */
 
-import { pendingConfirm, resolveConfirm } from '@/lib/agentLink'
+import { pendingChoice, pendingConfirm, resolveChoice, resolveConfirm } from '@/lib/agentLink'
 </script>
 
 <template>
   <Teleport to="body">
+    <div v-if="pendingChoice" class="agc-backdrop" role="dialog" aria-modal="true">
+      <div class="agc-dialog">
+        <div class="agc-title">AI 助手询问执行方式</div>
+        <p class="agc-message">{{ pendingChoice.message }}</p>
+        <p v-if="pendingChoice.note" class="agc-note">{{ pendingChoice.note }}</p>
+        <div class="agc-actions">
+          <button
+            v-for="choice in pendingChoice.choices"
+            :key="choice.value"
+            type="button"
+            class="agc-btn"
+            :class="{
+              'agc-btn--ok': choice.primary,
+              'agc-btn--cancel': !choice.primary,
+            }"
+            :data-ai-id="`agent:run-mode-${choice.value}`"
+            @click="resolveChoice(choice.value)"
+          >
+            {{ choice.label }}
+          </button>
+        </div>
+      </div>
+    </div>
     <div v-if="pendingConfirm" class="agc-backdrop" role="dialog" aria-modal="true">
       <div class="agc-dialog">
         <div class="agc-title">AI 助手请求执行操作</div>

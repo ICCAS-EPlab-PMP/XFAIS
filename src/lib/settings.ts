@@ -55,6 +55,12 @@ const state = reactive<AppSettings>({
   performance: { ...DEFAULT_SETTINGS.performance, ...(stored.performance ?? {}) },
   ai: {
     jevApiKey: aiStored.jevApiKey ?? aiDefaults.jevApiKey
+  },
+  remoteSync: {
+    cache: {
+      ...DEFAULT_SETTINGS.remoteSync.cache,
+      ...(stored.remoteSync?.cache ?? {})
+    }
   }
 })
 

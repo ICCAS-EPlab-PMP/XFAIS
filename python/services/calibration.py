@@ -223,6 +223,23 @@ def _internal_mode_error() -> Dict[str, str]:
     return _err(_INTERNAL_MODE_ERR_EN, _INTERNAL_MODE_ERR_ZH)
 
 
+#: Bilingual refusal for ``set_center`` on a FIXED-CENTRE session (com mode):
+#: the direct-beam centroid owns the centre, so a canvas click must not
+#: silently overwrite it. / 固定中心会话（直通光模式）上 ``set_center`` 的
+#: 双语拒绝理由——中心归直通光质心所有，画布点击不得静默覆盖。
+_FIXED_CENTER_ERR_EN = (
+    "Beam centre is fixed to the direct-beam centroid in this session; "
+    "re-pick the centre in the direct-beam step"
+)
+_FIXED_CENTER_ERR_ZH = "本会话光束中心已固定为直通光质心；请回到直通光步骤重新定心"
+
+
+def _fixed_center_error() -> Dict[str, str]:
+    """Bilingual refusal payload for the fixed-centre guard.
+    固定中心守卫的双语拒绝返回。"""
+    return _err(_FIXED_CENTER_ERR_EN, _FIXED_CENTER_ERR_ZH)
+
+
 def _check_cancel(cancel_event: Optional[asyncio.Event]) -> None:
     """Raise asyncio.CancelledError if the caller requested cancellation.
     若调用方请求取消则抛出 asyncio.CancelledError。"""
@@ -455,7 +472,20 @@ def _resolve_calibrant(
             raise FileNotFoundError(
                 f"Calibrant file not found: {path} / 未找到标样文件：{path}"
             )
-        calibrant = calibrant_mod.Calibrant(filename=str(path))
+        try:
+            calibrant = calibrant_mod.Calibrant(filename=str(path))
+        except ValueError as exc:
+            # pyFAI ≥2026.9 raises its own English-only ValueError HERE for a
+            # file that exists but carries no d-spacing lines; surface OUR
+            # bilingual message instead (older pyFAI constructs an empty
+            # Calibrant, which the d-spacing check below still catches).
+            # pyFAI ≥2026.9 对「文件存在但无 d 间距」的标样文件在构造时就抛
+            # 纯英文 ValueError；此处换成我们自己的双语报错（旧版 pyFAI 会
+            # 构造出空标样，由下方的 d 间距检查兜底）。
+            raise ValueError(
+                f"Calibrant file '{path.name}' contains no d-spacings. / "
+                f"标样文件 “{path.name}” 不含 d 间距数据。"
+            ) from exc
         name_used = path.stem
     else:
         raise ValueError(
@@ -464,9 +494,32 @@ def _resolve_calibrant(
         )
 
     # Sync the ring 2θ list to the session wavelength (PEP8 property setter).
+    # NOTE pyFAI ≥2026.9: ``Calibrant(filename=...)`` lazy-loads the .D file,
+    # so a file WITHOUT d-spacing lines surfaces pyFAI's raw English
+    # ``ValueError`` HERE (at first d-spacing access, i.e. the wavelength
+    # sync), not at construction — translate it into our bilingual message.
+    # Older pyFAI parses eagerly, keeps an empty d-spacing list and falls into
+    # the explicit ``has_dspacing`` branch below with the same wording.
     # 将环 2θ 列表与会话波长同步（PEP8 属性赋值）。
-    calibrant.wavelength = float(wavelength_m)
-    if not len(calibrant.dspacing):
+    # 注：pyFAI ≥2026.9 的 ``Calibrant(filename=...)`` 惰性加载 .D 文件，
+    # 「文件存在但无 d 间距」的原始英文 ValueError 在首次访问 dspacing（即
+    # 此处波长同步）时才抛出——统一翻译为双语报错。旧版 pyFAI 急切解析、
+    # 留下空 d 间距列表，落到下方显式检查并给出相同措辞。
+    try:
+        calibrant.wavelength = float(wavelength_m)
+        has_dspacing = bool(len(calibrant.dspacing))
+    except ValueError as exc:
+        filename = getattr(calibrant, "filename", None) or ""
+        if filename:
+            raise ValueError(
+                f"Calibrant file '{Path(str(filename)).name}' contains no "
+                f"d-spacings. / 标样文件 “{Path(str(filename)).name}” 不含 d 间距数据。"
+            ) from exc
+        raise ValueError(
+            f"Calibrant '{name_used}' has no d-spacings. / "
+            f"标样 “{name_used}” 不含 d 间距数据。"
+        ) from exc
+    if not has_dspacing:
         raise ValueError(
             f"Calibrant '{name_used}' has no d-spacings. / "
             f"标样 “{name_used}” 不含 d 间距数据。"
@@ -1152,6 +1205,10 @@ async def _action_update_peaks(
         return {
             "status": "ok",
             "peaks": [],
+            # No refinement was built for an empty list, so the renderer must
+            # not ask for a theoretical-ring overlay it cannot get.
+            # 空列表不建立精修器，前端不应再请求理论环叠加。
+            "hasGeometry": session.get("gr") is not None,
             "message": "Peak list cleared (no-op) / 峰列表已清空",
         }
 
@@ -1231,7 +1288,16 @@ async def _action_update_peaks(
     session["peaks"] = peaks_out
 
     await _progress(send_progress, 1.0, "Peaks updated / 峰列表已更新")
-    return {"status": "ok", "peaks": peaks_out}
+    # ``hasGeometry``: this call just built (or refreshed) the refinement, so
+    # the renderer may fetch the theoretical-ring overlay right away — that is
+    # the FIRST moment the backend can produce it (2026-11-04, P1-3).
+    # hasGeometry：本次调用已建立/刷新精修器，前端可立即取理论环叠加——
+    # 这是后端首次具备该能力的时刻（2026-11-04，P1-3）。
+    return {
+        "status": "ok",
+        "peaks": peaks_out,
+        "hasGeometry": session.get("gr") is not None,
+    }
 
 
 def _run_refine(gr: Any, passes: int, fix: List[str]) -> None:
@@ -1387,6 +1453,15 @@ async def _action_set_center(session: Dict[str, Any], payload: dict) -> dict:
     """
     if session.get("internal_standard"):
         return _internal_mode_error()
+    # FIXED-CENTRE session (com mode, 2026-11-04): the direct-beam centroid
+    # owns the centre. Allowing a canvas click to overwrite it used to silently
+    # undo the whole point of the mode (centre fixed, distance only) — reject
+    # it explicitly instead, in both languages.
+    # 固定中心会话（直通光模式，2026-11-04）：中心归直通光质心所有。此前画布
+    # 点击会静默覆盖它，等于抹掉「中心固定、只优化距离」的全部意义——现显式
+    # 双语拒绝。
+    if session.get("fixed_center"):
+        return _fixed_center_error()
 
     y = _as_float(payload.get("y"))
     x = _as_float(payload.get("x"))
@@ -1605,24 +1680,72 @@ def _extract_ring_overlay(session: Dict[str, Any], gr: Any, calibrant: Any,
         polygons = find_contours(tth_map, level=level)
         if not polygons:
             continue
-        pts = np.concatenate([np.asarray(p, dtype=np.float64) for p in polygons], axis=0)
-        # Downsample to <= _MAX_RING_POINTS per ring, then clip to the frame.
-        # 每环降采样至 ≤600 点，并裁剪到图像范围内。
-        if len(pts) > _MAX_RING_POINTS:
-            idx = np.unique(np.linspace(0, len(pts) - 1, _MAX_RING_POINTS).round().astype(int))
-            pts = pts[idx]
-        pts = pts[
-            (pts[:, 0] >= 0) & (pts[:, 0] <= h - 1)
-            & (pts[:, 1] >= 0) & (pts[:, 1] <= w - 1)
-        ]
-        if not len(pts):
+        # One contour level can come back as SEVERAL disconnected polygons — a
+        # ring extending beyond the frame is clipped into separate arcs (and
+        # border-hugging loops). The old code concatenated them into one flat
+        # list, so the canvas bridged the gap between arcs with a straight
+        # line across the image (画布错乱). Keep every polygon as its own
+        # polyline under ``segments``; the flat ``points`` (concatenation)
+        # stays for older consumers.
+        # 一个等值层可能返回多段不相连的等值线——超出画布的环被裁成若干弧段
+        # （以及贴边环线）。旧实现拼成一列扁平点，前端把段间空隙画成横穿图像
+        # 的直线（画布错乱）。现改为每段独立折线（segments）；扁平 points
+        # （拼接结果）保留以兼容旧消费方。
+        clipped = []
+        for poly in polygons:
+            p = np.asarray(poly, dtype=np.float64)
+            if len(p) < 2:
+                continue
+            p = p[
+                (p[:, 0] >= 0) & (p[:, 0] <= h - 1)
+                & (p[:, 1] >= 0) & (p[:, 1] <= w - 1)
+            ]
+            if len(p) >= 2:
+                clipped.append(p)
+        total = sum(len(p) for p in clipped)
+        if total < 2:
             continue
+        # Downsample to <= _MAX_RING_POINTS per ring, allocated PROPORTIONALLY
+        # per polygon (the old flat linspace over the concatenation could skip
+        # a small arc entirely).
+        # Short arcs (< 8 raw points) are kept verbatim: shaving them down to
+        # 2–3 points rounds a tiny corner arc into a chord and makes the
+        # overlay visibly miss the image edge; the per-segment floor for the
+        # proportional budget is 4 points for the same reason.
+        # 每环降采样至 ≤600 点，按段长度比例分配（旧的扁平 linspace 可能整段
+        # 跳过小弧段）。短弧（原始点数 < 8）原样保留——削到 2~3 点会把小弧段
+        # 拉成弦、叠加明显偏离图像边缘；比例分配的每段下限同样抬到 4 点。
+        budgets: List[int] = []
+        protected: List[bool] = []
+        for p in clipped:
+            short = len(p) < 8
+            protected.append(short)
+            budgets.append(len(p) if short else max(4, int(_MAX_RING_POINTS * len(p) / total)))
+        overflow = sum(budgets) - _MAX_RING_POINTS
+        while overflow > 0:
+            shaved = False
+            for i in sorted(range(len(budgets)), key=lambda k: -budgets[k]):
+                if overflow == 0:
+                    break
+                if not protected[i] and budgets[i] > 4:
+                    budgets[i] -= 1
+                    overflow -= 1
+                    shaved = True
+            if not shaved:
+                break  # every shaveable segment at the 4-point floor / 可削段均已到 4 点下限
+        segments = []
+        for p, budget in zip(clipped, budgets):
+            if len(p) > budget:
+                idx = np.unique(np.linspace(0, len(p) - 1, budget).round().astype(int))
+                p = p[idx]
+            segments.append([[float(r), float(c)] for r, c in p])
         d_val = d_spacings[ring_idx] if ring_idx < len(d_spacings) else None
         rings_out.append(
             {
                 "ring": int(ring_idx),
                 "d_spacing_A": float(d_val) if d_val is not None else None,
-                "points": [[float(r), float(c)] for r, c in pts],
+                "segments": segments,
+                "points": [pt for seg in segments for pt in seg],
             },
         )
     return rings_out

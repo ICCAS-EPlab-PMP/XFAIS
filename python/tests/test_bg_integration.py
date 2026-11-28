@@ -290,6 +290,60 @@ class TestBgSubtractHandlerIntegration:
         # 100 / 0.5 - 10 = 190
         np.testing.assert_allclose(saved, 190.0)
 
+    def test_batch_data_files_without_output_dir_writes_next_to_source(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """Regression (2026-11-04): web mode cannot send an ``output_dir``
+        (the browser has no server-side folder picker). ``data_files`` alone
+        must default to the source files' own directory and still return
+        ``output_files`` so the renderer can download the results through
+        /api/download. / 回归（2026-11-04）：web 模式无法提供 output_dir
+        （浏览器没有服务器端目录选择器）。仅给 data_files 时必须默认写到
+        源文件所在目录，并照常回带 output_files 供前端下载。"""
+        sample_a = tmp_path / "sample_00001.edf"
+        sample_a.write_bytes(b"fake-edf")
+        sample_b = tmp_path / "sample_00002.edf"
+        sample_b.write_bytes(b"fake-edf")
+        bg_file = tmp_path / "bg.edf"
+        bg_file.write_bytes(b"fake-bg")
+
+        sample_data = np.full((20, 20), 100.0, dtype=np.float32)
+        bg_data = np.full((20, 20), 10.0, dtype=np.float32)
+
+        def _fake_load(path: str):
+            if os.path.basename(path) == "bg.edf":
+                return bg_data, None, {"filename": os.path.basename(path)}
+            return sample_data, None, {"filename": os.path.basename(path)}
+
+        monkeypatch.setattr("python.service_launcher.ImageLoader.load", _fake_load)
+
+        from python.service_launcher import handle_bg_subtract
+
+        result = asyncio.run(
+            handle_bg_subtract(
+                {
+                    "action": "batch",
+                    "data_files": [str(sample_a), str(sample_b)],
+                    "bg_path": str(bg_file),
+                    "output_format": "h5",
+                    "transmission": 1.0,
+                },
+                _noop_progress,
+                asyncio.Event(),
+            )
+        )
+
+        assert result["status"] == "ok"
+        assert result["success_count"] == 2
+        assert result["output_dir"] == str(tmp_path)
+        expected = [
+            str(tmp_path / "sample_00001_subtracted.h5"),
+            str(tmp_path / "sample_00002_subtracted.h5"),
+        ]
+        assert result["output_files"] == expected
+        for path in expected:
+            assert Path(path).is_file(), f"expected exported file missing: {path}"
+
     def test_preview_result_renders_subtracted_image(
         self, tmp_path, monkeypatch
     ) -> None:
@@ -398,7 +452,12 @@ class TestBgSubtractHandlerIntegration:
         np.testing.assert_allclose(rendered["max"], 100.0)
 
     def test_ionchamber_match_handler(self, tmp_path) -> None:
-        """Ionchamber match handler returns matches."""
+        """Ionchamber match handler returns matches with computed transmission.
+
+        The background ionchamber file is mandatory (2026-10-29): without it
+        the handler now reports an explicit error instead of returning a table
+        with an empty transmission column.
+        """
         # Create ionchamber files
         ion_dir = tmp_path / "ions"
         ion_dir.mkdir()
@@ -423,6 +482,7 @@ class TestBgSubtractHandlerIntegration:
                     "action": "ionchamber_match",
                     "data_files": ["wkf-G1-Q-30-2-waxs-11.9s_00001.tiff"],
                     "ionchamber_files": [sample_ion_path, bg_ion_path],
+                    "bg_ionchamber_path": bg_ion_path,
                 },
                 _noop_progress,
                 asyncio.Event(),
@@ -431,6 +491,10 @@ class TestBgSubtractHandlerIntegration:
 
         assert result["status"] == "ok"
         assert result["count"] == 1
+        row = result["matches"][0]
+        assert row["transmission_computed"] is True
+        # median(sample) / median(bg) = 2.8085675e-7 / 3.305e-7
+        assert row["transmission"] == pytest.approx(0.849793, rel=1e-4)
 
 
 # ===========================================================================

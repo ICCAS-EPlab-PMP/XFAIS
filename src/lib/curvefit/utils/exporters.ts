@@ -9,7 +9,7 @@ import { platform } from '../platform/platform'
 import { useSpectrum } from '../stores/spectrum'
 import { usePeaks } from '../stores/peaks'
 import { useFit } from '../stores/fit'
-import { useBatch } from '../stores/batch'
+import { useBatch, fmtNonNeg } from '../stores/batch'
 import { csvEscape, fmtMs, fmtSci, fmtSig, timeStamp } from '../utils/format'
 
 /** Parameter CSV: one row per (peak, parameter). */
@@ -266,9 +266,18 @@ export async function saveTextFile(defaultName: string, content: string): Promis
 /**
  * Batch summary CSV: one row per (file, peak) with center/height/FWHM/area
  * (± stderr) and the per-file fit stats repeated on every row (spreadsheet
- * friendly). Failed files get a single row with their error.
+ * friendly). Failed files get a single row with their error. `mode` /
+ * `center_fixed` record how each curve was fitted (2026-11-25: 峰位固定 /
+ * 自由拟合); `baseline_mode` / `baseline_params` record the baseline
+ * handling (2026-11-25 B2: 'fixed' = the reference's function + coefficients,
+ * locked — identical on every row; 'refine' = refined per curve). Quantities
+ * that are ≥ 0 by definition (height/area/FWHM/stderrs) go through fmtNonNeg:
+ * non-finite → empty cell, tiny negative drift → 0 — never "-0"/"NaN"/"Inf".
  * 批量汇总 CSV：每（文件×峰）一行，含参数±标准误；每行重复该文件的拟合
- * 统计（便于筛选透视）。失败文件占一行错误信息。
+ * 统计（便于筛选透视）。失败文件占一行错误信息。mode / center_fixed 记录
+ * 该曲线的拟合模式与峰位是否固定；baseline_mode / baseline_params 记录基线
+ * 处理（fixed = 与基准相同，每行系数一致；refine = 按各曲线精修）。按定义
+ * 非负的量走 fmtNonNeg：非有限 → 留空，微小负漂移 → 0——不出现 "-0"/"NaN"/"Inf"。
  */
 export function buildBatchSummaryCsv(): string {
   const batch = useBatch()
@@ -276,9 +285,13 @@ export function buildBatchSummaryCsv(): string {
   if (!rs || rs.length === 0) return ''
   const head = [
     'file',
+    'mode',
+    'baseline_mode',
+    'baseline_params',
     'peak',
     'fn',
     'center',
+    'center_fixed',
     'center_err',
     'height',
     'height_err',
@@ -291,8 +304,8 @@ export function buildBatchSummaryCsv(): string {
     'time_ms',
     'status',
   ]
-  const rows: string[] = [`# 批量拟合报告 ${timeStamp()}`]
-  rows.push(`# 峰位软约束 ±${batch.batchOpts.centerPct}% · 幅值自由 · 背景与数据窗口同模板`)
+  const rows: string[] = [`# 以当前为基准批量拟合 · 汇总 ${timeStamp()}`]
+  rows.push('# 模式 fixedCenter = 峰位固定·批量优化（峰中心锁定在基准位置，center_fixed=yes）；free = 同峰数·自由拟合（峰数不变，其余自由）。幅值以各曲线自身数据为初猜；峰高/面积/FWHM/标准误非负（非有限留空）；数据窗口同基准。baseline_mode: fixed = 基线与基准相同（函数与系数锁定，baseline_params 每行一致）；refine = 以基准为种子按各曲线精修。baseline_params 形如 b0=…;b1=…')
   rows.push(head.join(','))
   for (const r of rs) {
     const stat = [
@@ -304,25 +317,34 @@ export function buildBatchSummaryCsv(): string {
       r.status,
     ]
     if (r.status === 'done' && r.peaks) {
+      const bparams = r.baselineP
+        ? Object.keys(r.baselineP)
+            .map((k) => `${k}=${fmtSig(r.baselineP![k] ?? 0, 8)}`)
+            .join(';')
+        : ''
       r.peaks.forEach((p) => {
         rows.push(
           [
             r.name,
+            r.mode ?? '',
+            r.baselineMode ?? '',
+            bparams,
             p.index,
             csvEscape(p.fnName),
             fmtSig(p.center, 10),
-            fmtSig(p.centerErr, 6),
-            fmtSig(p.height, 10),
-            fmtSig(p.heightErr, 6),
-            fmtSig(p.fwhm, 10),
-            fmtSig(p.area, 10),
+            p.centerFixed ? 'yes' : 'no',
+            fmtNonNeg(p.centerErr, 6, ''),
+            fmtNonNeg(p.height, 10, ''),
+            fmtNonNeg(p.heightErr, 6, ''),
+            fmtNonNeg(p.fwhm, 10, ''),
+            fmtNonNeg(p.area, 10, ''),
             ...stat,
           ].join(','),
         )
       })
     } else {
       rows.push(
-        [r.name, '', '', '', '', '', '', '', '', '', '', '', '', '', csvEscape(r.error ?? r.status)].join(','),
+        [r.name, r.mode ?? '', r.baselineMode ?? '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', csvEscape(r.error ?? r.status)].join(','),
       )
     }
   }

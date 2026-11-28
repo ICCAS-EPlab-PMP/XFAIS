@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 test_bg_ionchamber_fixes.py — Regression tests for the ionchamber import/match
-fixes (2026-11-01, AI-build batch).
+fixes (2026-11-01, mainline batch).
 
 Covers the three defects found in the "does bg subtraction still mishandle
 ionchamber files?" audit:
@@ -142,6 +142,13 @@ class TestIonFolderScan:
         (data_dir / "wkf-G1-Q-30-2-waxs-11.9s_00001.tif").write_bytes(b"")
         for name in ion_names:
             (ion_dir / name).write_bytes(b"")
+        # The 2026-10 batch made a background ionchamber file MANDATORY for
+        # this action (missing bg = loud error instead of an empty column), so
+        # the harness must supply one for the handler to reach the matching.
+        # 2026-10 批次起背景电离室文件成为本动作硬性必填（缺失即报错而非空列），
+        # 测试必须提供一份背景文件才能走到匹配段。
+        bg_ion = tmp_path / "bg.Ionchamber"
+        _write_ion_text(bg_ion)
 
         result = asyncio.run(
             handle_bg_subtract(
@@ -149,7 +156,7 @@ class TestIonFolderScan:
                     "action": "ionchamber_match",
                     "data_files": [str(data_dir / "wkf-G1-Q-30-2-waxs-11.9s_00001.tif")],
                     "ionchamber_folder": str(ion_dir),
-                    "bg_ionchamber_path": "",
+                    "bg_ionchamber_path": str(bg_ion),
                 },
                 _noop_progress,
                 asyncio.Event(),

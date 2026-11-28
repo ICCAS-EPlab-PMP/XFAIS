@@ -88,28 +88,28 @@
           <CalibPeakPanel
             v-else-if="step === 'peaks'"
             :peaks="peaks"
-            :sensitivity="sensitivity"
             :band-tol="bandTolPx"
             :current-ring="currentRing"
-            :detecting="detecting"
             :guide-count="ringGuide.length"
             :ring-picking="ringPicking"
             :center-picking="centerPicking"
+            :hide-center-pick="setupForm.mode === 'com'"
+            :erase-armed="eraseArmed"
+            :can-undo="peakUndoStack.length > 0"
             :beyond-mask="beyondMask"
-            :remove-existing="removeExisting"
             :refreshing="refreshingRings"
-            @auto="handleAutoPeaks"
-            @update:sensitivity="sensitivity = $event"
             @update:band-tol="bandTolPx = $event"
             @update:current-ring="currentRing = $event"
             @clear="handleClearPeaks"
             @finish-ring="finishRingPick"
             @clear-guides="ringGuide = []"
             @toggle-center-pick="toggleCenterPick"
+            @toggle-erase="eraseArmed = !eraseArmed"
+            @undo="undoPeakStep"
             @update:beyond-mask="beyondMask = $event"
-            @update:remove-existing="removeExisting = $event"
             @refresh-rings="handleRefreshRings"
             @update-ring="handleRenameRing"
+            @delete-ring="handleDeleteRing"
           />
 
           <!-- Internal-standard step 2: pick ONE known ring + enter its value
@@ -345,11 +345,14 @@
                 : t('calibration.com.canvasIdle'))
             : (step === 'ring'
                 ? t('calibration.ring.canvasHint')
-                : (step === 'peaks' && centerPicking ? centerPickHint : undefined))"
+                : (step === 'peaks' && eraseArmed ? eraseHint
+                  : (step === 'peaks' && centerPicking ? centerPickHint : undefined)))"
           :mask-overlay="maskOverlay"
           :mask-style="maskStyle"
-          :beam-center="refinedBeamCenter"
-          :region-mode="step === 'com' ? comPickMode : null"
+          :beam-center="step === 'com' ? null : refinedBeamCenter"
+          :region-mode="step === 'com'
+            ? comPickMode
+            : (step === 'peaks' && eraseArmed ? 'rect' : null)"
           :com-region="comRegion"
           :com-center="comCenter"
           @canvas-click="onCanvasClick"
@@ -363,7 +366,7 @@
           <span v-if="step === 'peaks'" class="cv-legend-item">{{ guideCountLabel }}</span>
           <span v-if="step === 'ring'" class="cv-legend-item">{{ ringPointsLabel }}</span>
           <span
-            v-if="refinedBeamCenter"
+            v-if="refinedBeamCenter && step !== 'com'"
             class="cv-legend-item cv-legend-item--center"
             :title="beamCenterLegendTitle"
           >
@@ -730,6 +733,13 @@ function clearComCenter(): void {
  * 结构化克隆（BUG C 惯用法）。
  */
 async function onRegionSelected(region: CalibRegion): Promise<void> {
+  // Peaks-step box-erase (2026-10-25): the rect is a pure frontend filter —
+  // remove existing peaks inside, then sync via update_peaks.
+  // 峰拾取步的框选擦除：矩形纯前端过滤，删除框内已有峰后经 update_peaks 同步。
+  if (step.value === 'peaks' && eraseArmed.value) {
+    erasePeaksInRegion(region)
+    return
+  }
   const sid = comSessionId.value
   if (!sid) {
     toast.push({ title: t('calibration.com.title'), message: t('calibration.errors.noSession'), tone: 'error' })
@@ -894,16 +904,20 @@ const colormapOptions = [
 
 // Peak state / 峰状态
 const peaks = ref<CalibPeak[]>([])
-// 2026-10-22 用户反馈：默认 0.5 时 massif 峰识别容易过宽（cutoff 偏低、keep
-// 偏多），默认降为 0.2，高级区（CalibPeakPanel 的 <details>）也已默认展开，
-// 便于直接调灵敏度。
-const sensitivity = ref(0.2)
 // Ring-band half-width ±dr for ring_pick (2026-10-23: user-settable, default
 // 5 px per user request — the original hidden constant was 15 px and too wide).
 // ring_pick 的环带半宽 ±dr（默认 5px——原后端隐藏常量 15px 偏宽）。
+// (2026-10-25: the sensitivity knob is GONE — the full-image auto-detect
+// 高级 section was removed at user request; ring picking is manual-only.)
 const bandTolPx = ref(5)
-const detecting = ref(false)
 const rings = ref<CalibRing[]>([])
+
+// Rings stashed while the user is on the com (direct-beam) step (2026-11-04):
+// the beam frame must show no theoretical-ring overlay (calib2 never draws
+// them there). Leaving com restores them; a refresh while on com writes here.
+// com（直通光）步骤期间暂存的理论环（2026-11-04）：直通光图不得叠加理论环
+// （calib2 在此从不画环）。离开 com 时恢复；在 com 期间刷新则写入暂存。
+const stashedRings = ref<CalibRing[]>([])
 
 // REQ 2: ring-by-ring picking — the CURRENT ring number (calib2-style 1-based
 // UI; sent to the backend as the 0-based assignRing = currentRing - 1).
@@ -913,15 +927,132 @@ const rings = ref<CalibRing[]>([])
 // 画布点击始终为该环收集引导点；完成本环收环后自动跳到 max+1。
 const currentRing = ref(1)
 
-// calib2-parity extraction options (STEP 0 study of pyFAI PeakPickingTask.py).
+// calib2-parity extraction option (STEP 0 study of pyFAI PeakPickingTask.py).
 // calib2 对标的提取选项（对 PeakPickingTask.py 的源码调研）。
 /** "Extract peaks, beyond masked values" — calib2 Ring tool (line 1247). */
 const beyondMask = ref(false)
-/** "Remove a set of already identified peaks" — calib2 Rubber tool (line 1281),
- *  applied to the extraction region before merging harvested peaks. */
-const removeExisting = ref(false)
 /** 刷新环号/自检 in flight. */
 const refreshingRings = ref(false)
+
+/**
+ * Box-erase of existing points (2026-10-25): replaces the never-working
+ * "移除拾取区已有点" checkbox. Arming switches the canvas to rect-region mode
+ * (crosshair cursor); the dragged box removes every existing peak inside —
+ * zoom/pan stay available, coordinates are zoom-aware via the canvas's region
+ * machinery. Single-shot: disarms after the box lands.
+ * 框选移除已有点（2026-10-25）：取代从未生效的旧勾选。激活后画布切矩形框选
+ * （十字光标），拖框删除框内全部已有峰；缩放平移仍可用（区域坐标随缩放换算）。
+ * 一次性：落框后自动退出。
+ */
+const eraseArmed = ref(false)
+const eraseHint = computed(() =>
+  isZh.value
+    ? '拖出一个矩形删除框内全部已有峰（可先放大）；落框后自动退出，Esc 取消草稿'
+    : 'Drag a rectangle to delete every existing peak inside (zoom in first if needed); disarms after the box lands, Esc cancels',
+)
+
+/**
+ * Peak-operation undo (回退, 2026-10-25): snapshot of the peak list + current
+ * ring + guide points taken BEFORE each user mutation (harvest / box-erase /
+ * delete-ring / renumber / refresh / single-point remove / set-centre refresh).
+ * Undo restores the snapshot and re-pushes it in keep mode. Geometry side
+ * effects (first-harvest centre seed, set-centre) are NOT reverted.
+ * 峰操作撤销（回退）：每次用户改动前快照峰表+当前环号+引导点；回退即恢复并
+ * 以 keep 模式重推。几何类副作用（首环中心种子、点选中心）不在回退范围。
+ */
+interface PeakUndoSnapshot {
+  peaks: CalibPeak[]
+  currentRing: number
+  ringGuide: Array<{ y: number; x: number }>
+}
+const peakUndoStack = ref<PeakUndoSnapshot[]>([])
+const PEAK_UNDO_MAX = 30
+
+/** Snapshot the current peak state for 回退 — call BEFORE a user mutation. */
+function pushPeakUndo(): void {
+  peakUndoStack.value.push({
+    peaks: peaks.value.map(p => ({ ...p })),
+    currentRing: currentRing.value,
+    ringGuide: ringGuide.value.map(p => ({ ...p })),
+  })
+  if (peakUndoStack.value.length > PEAK_UNDO_MAX) peakUndoStack.value.shift()
+}
+
+/** 回退 button: restore the last snapshot and re-push it (keep mode). */
+function undoPeakStep(): void {
+  const snap = peakUndoStack.value.pop()
+  if (!snap) return
+  peaks.value = snap.peaks
+  currentRing.value = snap.currentRing
+  ringGuide.value = snap.ringGuide
+  pushPeaksUpdate({ allowEmpty: peaks.value.length === 0 })
+  toast.push({
+    title: t('calibration.peaks.title'),
+    message: isZh.value
+      ? `已回退上一步峰操作（现 ${peaks.value.length} 个峰）`
+      : `Last peak operation undone (${peaks.value.length} peaks now)`,
+    tone: 'info',
+  })
+}
+
+/** Delete EVERY peak of one ring (null = the unassigned row), undoable. */
+function handleDeleteRing(ring: number | null): void {
+  const doomed = peaks.value.filter(p => p.ring === ring)
+  if (doomed.length === 0) return
+  pushPeakUndo()
+  peaks.value = peaks.value.filter(p => p.ring !== ring)
+  pushPeaksUpdate({ allowEmpty: peaks.value.length === 0 })
+  const label = ring == null
+    ? (isZh.value ? '未分配环号' : 'unassigned')
+    : (isZh.value ? `第 ${ring + 1} 环` : `ring ${ring + 1}`)
+  toast.push({
+    title: t('calibration.peaks.title'),
+    message: isZh.value
+      ? `已删除${label}的 ${doomed.length} 个峰`
+      : `Deleted ${doomed.length} peak(s) of ${label}`,
+    tone: 'info',
+  })
+}
+
+/**
+ * Box-erase handler (region-selected while the erase mode is armed): remove
+ * every peak inside the rect, one undo step, then disarm.
+ * 框选擦除：删除矩形内全部峰（可回退），随后退出武装。
+ */
+function erasePeaksInRegion(region: CalibRegion): void {
+  eraseArmed.value = false
+  if (region.kind !== 'rect') return
+  const y0 = Math.min(region.y0, region.y1)
+  const y1 = Math.max(region.y0, region.y1)
+  const x0 = Math.min(region.x0, region.x1)
+  const x1 = Math.max(region.x0, region.x1)
+  const kept = peaks.value.filter(p => !(p.y >= y0 && p.y <= y1 && p.x >= x0 && p.x <= x1))
+  const removed = peaks.value.length - kept.length
+  if (removed === 0) {
+    toast.push({
+      title: t('calibration.peaks.title'),
+      message: isZh.value ? '框内没有已有点' : 'No existing points inside the box',
+      tone: 'info',
+    })
+    return
+  }
+  pushPeakUndo()
+  peaks.value = kept
+  pushPeaksUpdate({ allowEmpty: kept.length === 0 })
+  toast.push({
+    title: t('calibration.peaks.title'),
+    message: isZh.value
+      ? `已移除框内 ${removed} 个峰（可回退）`
+      : `Removed ${removed} peak(s) inside the box (undoable)`,
+    tone: 'info',
+  })
+}
+
+// Leaving the peaks step disarms the erase mode; a stale armed cursor on the
+// refine/preview canvas would be confusing.
+watch(step, s => {
+  if (s !== 'peaks') eraseArmed.value = false
+})
 
 // Ring-guide points (owned here; drawn by CalibCanvas) / 环引导点
 const ringGuide = ref<Array<{ y: number; x: number }>>([])
@@ -942,6 +1073,10 @@ const centerPicking = ref(false)
 let centerSeq = 0
 
 function toggleCenterPick(): void {
+  // com mode owns the centre via the direct-beam centroid — the backend
+  // rejects set_center there, so never arm the picker.
+  // 直通光模式下中心归质心所有——后端拒绝 set_center，禁止武装拾取。
+  if (setupForm.value.mode === 'com') return
   centerPicking.value = !centerPicking.value
 }
 
@@ -970,7 +1105,14 @@ async function setCenterAt(row: number, col: number): Promise<void> {
     }))
     if (seq !== centerSeq) return // superseded / 已被取代
     geometry.value = normalizeGeometry(data.geometry)
-    if (Array.isArray(data.peaks) && data.peaks.length > 0) applyPeaksResponse(data)
+    if (Array.isArray(data.peaks) && data.peaks.length > 0) {
+      // set_center re-derives AUTO ring numbers — a peak-list mutation the
+      // user may want to undo (the centre seed itself is NOT reverted).
+      pushPeakUndo()
+      // The overlay is refreshed unconditionally below.
+      // 叠加统一在下方无条件刷新。
+      applyPeaksResponse(data, { refreshOverlay: false })
+    }
     void refreshRingOverlay()
     const refreshed = numberOrNull(data.rings_refreshed) ?? 0
     const pos = `(${row.toFixed(0)}, ${col.toFixed(0)}) px`
@@ -1028,6 +1170,11 @@ watch(
         ringsCount: rings.value.length,
         refined: geometry.value !== null,
         exported: exportResult.value !== null,
+        // 2026-10-25: mode + wizard step — lets the AI guided tour pick the
+        // right step table for the active branch (calibrant / internal / com).
+        // 模式与向导步骤——供 AI 教学按当前支路选择正确的步骤表。
+        mode: setupForm.value.mode,
+        step: step.value,
       },
     })
   },
@@ -1123,7 +1270,7 @@ function normalizePeaks(raw: unknown): CalibPeak[] {
   return out
 }
 
-/** Rings: [{ring, points: [y,x][]}] or bare polyline arrays. */
+/** Rings: [{ring, points: [y,x][], segments: [[y,x][]]}] or bare polyline arrays. */
 function normalizeRings(raw: unknown): CalibRing[] {
   if (!Array.isArray(raw)) return []
   const out: CalibRing[] = []
@@ -1133,7 +1280,20 @@ function normalizeRings(raw: unknown): CalibRing[] {
     } else if (item && typeof item === 'object') {
       const o = item as Record<string, unknown>
       const pts = Array.isArray(o.points) ? (o.points.filter(Array.isArray) as number[][]) : []
-      out.push({ ring: numberOrNull(o.ring) ?? idx, points: pts })
+      // Backend v0.3.5 per-arc segments: a ring clipped by the frame must not
+      // be stroked as one polyline. / 后端 v0.3.5 分段：被画布裁切的环不能按
+      // 一条折线描。
+      const segs = Array.isArray(o.segments)
+        ? o.segments
+            .filter(Array.isArray)
+            .map(seg => seg.filter(Array.isArray) as number[][])
+            .filter(seg => seg.length > 1)
+        : []
+      out.push({
+        ring: numberOrNull(o.ring) ?? idx,
+        points: pts,
+        segments: segs.length ? segs : undefined,
+      })
     }
   })
   return out.filter(r => r.points.length > 1)
@@ -1653,8 +1813,13 @@ watch(() => setupForm.value.mode, () => {
 function resetSessionResults(): void {
   peaks.value = []
   rings.value = []
+  stashedRings.value = []
   currentRing.value = 1
   ringGuide.value = []
+  // A fresh session invalidates every undo snapshot (they belong to the old
+  // peak list). / 新会话使全部回退快照失效（属于旧峰表）。
+  peakUndoStack.value = []
+  eraseArmed.value = false
   maskOverlay.value = null
   maskStats.value = null
   chi2.value = null
@@ -1926,31 +2091,8 @@ function onMaskStyleChange(value: string): void {
 
 // === Peaks / 峰拾取 ===
 
-async function handleAutoPeaks(): Promise<void> {
-  if (!sessionActive.value) {
-    toast.push({ title: t('calibration.title'), message: t('calibration.errors.noSession'), tone: 'error' })
-    return
-  }
-  detecting.value = true
-  try {
-    const data = await submitAndWait('calibration', sessionPayload('detect_peaks', {
-      sensitivity: sensitivity.value,
-      beyondMask: beyondMask.value,
-    }))
-    // 高级：全图自动拾取 REPLACES the list, assigns theoretical rings via the
-    // keep-mode push (all rings null → backend assigns), then re-groups the
-    // table by ring. / 全图自动拾取整表替换，经 keep 推送分配理论环号后按环
-    // 重新分组。
-    peaks.value = normalizePeaks(data.peaks)
-    pushPeaksUpdate()
-  } catch (err) {
-    toastError(t('calibration.title'), err, t('calibration.errors.loadFailed'))
-  } finally {
-    detecting.value = false
-  }
-}
-
 function handleClearPeaks(): void {
+  pushPeakUndo()
   peaks.value = []
   // Explicit clear — tell the backend too. The backend now treats an EMPTY
   // peak list as a no-op clear (STEP 1 fix), so this can no longer produce
@@ -1967,10 +2109,26 @@ let peaksUpdateSeq = 0
  *  Stale responses (a newer push happened meanwhile) are dropped by the
  *  caller's seq guard. The table is (re-)grouped by ring: ascending ring
  *  numbers, unassigned peaks last. / 应用 update_peaks 响应（环号 + 自检
- *  字段），并按环号升序重新分组（未分配者居后）。 */
-function applyPeaksResponse(data: Record<string, unknown>): void {
+ *  字段），并按环号升序重新分组（未分配者居后）。
+ *
+ *  2026-11-04: when the backend reports ``hasGeometry`` the round-trip has
+ *  just built/refreshed the session's refinement, so the theoretical-ring
+ *  overlay is refreshed here — the first harvest now draws the rings
+ *  immediately (calib2 parity) instead of only after refine. Callers that
+ *  already refresh the overlay themselves pass ``refreshOverlay: false`` so
+ *  one response never triggers two overlay requests.
+ *  2026-11-04：后端回带 hasGeometry 表示本次往返已建立/刷新精修器，因此
+ *  在这里刷新理论环叠加——首次收峰即可看到环（对齐 calib2），不再等到精修。
+ *  自身已刷新叠加的调用方传 refreshOverlay: false，避免同一响应请求两次。 */
+function applyPeaksResponse(
+  data: Record<string, unknown>,
+  opts: { refreshOverlay?: boolean } = {},
+): void {
   if (!Array.isArray(data.peaks)) return
   peaks.value = sortPeaksByRing(normalizePeaks(data.peaks))
+  if (opts.refreshOverlay !== false && data.hasGeometry === true) {
+    void refreshRingOverlay()
+  }
 }
 
 /** Group peaks by ring (ascending; unassigned last) — the peak table layout
@@ -2023,50 +2181,13 @@ function pushPeaksUpdate(opts: { mode?: 'assign' | 'keep'; allowEmpty?: boolean 
   })
 }
 
-// === Extraction-region + duplicate-handling helpers (calib2 parity) ===
-
-/** Harvest region returned by ring_pick: the band (and contiguous arc) the
- *  backend actually harvested. / ring_pick 返回的实际收峰区域（环带/弧段）。 */
-interface CalibHarvestRegion {
-  cy: number
-  cx: number
-  radiusPx: number
-  tolPx: number
-  arc: { a0: number; a1: number } | null
-}
-
-function parseHarvestRegion(raw: unknown): CalibHarvestRegion | null {
-  if (!raw || typeof raw !== 'object') return null
-  const o = raw as Record<string, unknown>
-  const cy = numberOrNull(o.cy)
-  const cx = numberOrNull(o.cx)
-  const radiusPx = numberOrNull(o.radiusPx)
-  if (cy == null || cx == null || radiusPx == null) return null
-  let arc: { a0: number; a1: number } | null = null
-  if (o.arc && typeof o.arc === 'object') {
-    const a = o.arc as Record<string, unknown>
-    const a0 = numberOrNull(a.a0)
-    const a1 = numberOrNull(a.a1)
-    if (a0 != null && a1 != null && a1 > a0) arc = { a0, a1 }
-  }
-  return {
-    cy, cx, radiusPx,
-    tolPx: numberOrNull(o.tolPx) ?? 15,
-    arc,
-  }
-}
-
-/** Is a point inside the harvested ring band (and arc, when contiguous)? */
-function inHarvestRegion(p: { y: number; x: number }, region: CalibHarvestRegion): boolean {
-  const dr = Math.abs(Math.hypot(p.y - region.cy, p.x - region.cx) - region.radiusPx)
-  if (dr > region.tolPx + 6) return false
-  if (region.arc) {
-    const TWO_PI = 2 * Math.PI
-    const delta = (((Math.atan2(p.y - region.cy, p.x - region.cx) - region.arc.a0) % TWO_PI) + TWO_PI) % TWO_PI
-    return delta <= region.arc.a1 - region.arc.a0
-  }
-  return true
-}
+// === Extraction-region helpers (calib2 parity) ===
+// (2026-10-25: the Rubber "remove existing points in the harvest band" option
+// and its harvest-region parsing are GONE — replaced by the explicit
+// box-erase mode (erasePeaksInRegion above), which works on already-collected
+// points at any time instead of silently filtering during a harvest.)
+// （2026-10-25：Rubber“收峰前去重”选项与收峰区域解析已移除——由显式框选
+// 擦除取代，随时可用，而非仅在收峰瞬间过滤。）
 
 /** calib2 "+" semantics with DISPLAY ring numbers (1-based): the next ring
  *  number is max(existing display ring)+1; 1 when the table is empty.
@@ -2090,6 +2211,7 @@ function handleRenameRing(oldRing: number, newRing: number): void {
   if (oldRing === newRing || newRing < 0) return
   const touched = peaks.value.some(p => p.ring === oldRing)
   if (!touched) return
+  pushPeakUndo()
   peaks.value = sortPeaksByRing(
     peaks.value.map(p => (p.ring === oldRing ? { ...p, ring: newRing, ringUser: true } : p)),
   )
@@ -2103,6 +2225,7 @@ function handleRenameRing(oldRing: number, newRing: number): void {
  *  按当前几何重新分配环号，并对偏离理论环的峰逐个告警。 */
 async function handleRefreshRings(): Promise<void> {
   if (!sessionActive.value || peaks.value.length === 0) return
+  pushPeakUndo()
   refreshingRings.value = true
   const seq = ++peaksUpdateSeq
   try {
@@ -2215,10 +2338,11 @@ const needRingPointsMessage = computed(() =>
  * REQ 2 ring-by-ring finish: ≥3 guide points → backend ring_pick (circle fit +
  * calib2 extraction) with ``assignRing`` = the CURRENT ring number (converted
  * from the 1-based spinner to the 0-based backend index) → harvested peaks are
- * stamped with exactly that ring (NOT theoretical nearest) → apply the Rubber
- * duplicate option → merge + dedupe → re-group the table by ring → clear
- * guides → spinner auto-advances to max+1 → update_peaks (keep mode honors the
- * stamped rings).
+ * stamped with exactly that ring (NOT theoretical nearest) → merge + dedupe →
+ * re-group the table by ring → clear guides → spinner auto-advances to max+1
+ * → update_peaks (keep mode honors the stamped rings). The whole merge is one
+ * undoable operation (回退). (2026-10-25: the Rubber in-band dedup option is
+ * gone — use 框选移除已有点 to clean up afterwards.)
  *
  * Extraction variants (STEP 0, PeakPickingTask.py:1243-1265): default
  * extractMode="contiguous" is calib2's "Arc" tool ("Extract contiguous
@@ -2226,9 +2350,9 @@ const needRingPointsMessage = computed(() =>
  * beyondMask option ("Ring" tool, "Extract peaks, beyond masked values") the
  * FULL ring is harvested and masked positions never block it.
  * 逐一环选完成：引导点 → ring_pick（携带 assignRing=当前环号，界面 1 起换算为
- * 0 起后端环号）→ 收到的峰直接打上该环号（而非理论最近环）→ Rubber 去重选项
- * → 并入去重 → 按环重新分组 → 清引导点 → 数字框自动跳到 max+1 → keep 模式
- * 推送（尊重已打环号）。默认连续提取（Arc 语义）；勾选越过掩码则整环提取。
+ * 0 起后端环号）→ 收到的峰直接打上该环号（而非理论最近环）→ 并入去重 → 按环
+ * 重新分组 → 清引导点 → 数字框自动跳到 max+1 → keep 模式推送（尊重已打环号）。
+ * 整个并入是一次可回退操作。默认连续提取（Arc 语义）；勾选越过掩码则整环提取。
  */
 async function finishRingPick(): Promise<void> {
   if (ringPicking.value) return
@@ -2273,15 +2397,10 @@ async function finishRingPick(): Promise<void> {
       // 只传环带半宽；灵敏度只作用于全图自动拾取（同日用户反馈）。
       tolPx: bandTolPx.value,
     }))
+    // Undoable from here on: the merge/clear below is one user operation.
+    // 自此可回退：下方的并入/清引导点算一次用户操作。
+    pushPeakUndo()
     const harvested = normalizePeaks(data.peaks)
-    const region = parseHarvestRegion(data.region)
-
-    // Rubber option: remove the old points inside the harvested band/arc
-    // before merging the fresh harvest. / Rubber 选项：并入新收峰前，移除
-    // 环带（弧段）内的已有点。
-    if (removeExisting.value && region) {
-      peaks.value = peaks.value.filter(p => !inHarvestRegion(p, region))
-    }
 
     let added = false
     for (const p of harvested) {
@@ -2333,13 +2452,12 @@ async function finishRingPick(): Promise<void> {
     // (calib2 "+" semantics). / 按环重新分组，数字框跳到 max+1。
     peaks.value = sortPeaksByRing(peaks.value)
     if (added) currentRing.value = nextDisplayRing()
-    const pushed = pushPeaksUpdate()
-    // The auto-seeded centre's ring overlay needs the refinement the update
-    // just built — refresh AFTER the round-trip (firing earlier hits a
-    // session without gr and the backend politely refuses).
-    // 中心自动种子后的理论环叠加依赖 update_peaks 建立的精修器——在往返
-    // 之后再刷新（过早调用时后端还没有 gr，会被拒绝）。
-    if (seeded) void pushed.then(() => refreshRingOverlay())
+    // The overlay is now refreshed by applyPeaksResponse itself (it reacts to
+    // the backend's hasGeometry flag), so the auto-seeded centre's rings show
+    // up right after this round-trip without a second request.
+    // 理论环叠加现由 applyPeaksResponse 按后端 hasGeometry 标志自行刷新，
+    // 中心自动种子后的环在本次往返后即出现，无需再发第二次请求。
+    void pushPeaksUpdate()
   } catch (err) {
     toastError(t('calibration.title'), err, t('calibration.errors.loadFailed'))
   } finally {
@@ -2590,11 +2708,30 @@ watch(() => setupForm.value.imagePath, () => {
 // has session["gr"] since ring_standard succeeded. / 进入内标预览步时刷新一次
 // 1D/2D 积分预览（对标精修步的刷新）；ring_standard 成功后后端已持有
 // session["gr"]。
-watch(step, (s) => {
+watch(step, (s, prev) => {
   if (s === 'preview') void refreshIntegrationPreview()
   // Region selection only exists on the com step — leaving it disarms any
   // pending draft. / 区域框选只属于 com 步骤——离开即解除武装。
   if (s !== 'com') comPickMode.value = null
+  // Theoretical rings belong to the standard image: stash and clear them on
+  // the way into com (the direct-beam frame must not carry an overlay), then
+  // restore them when the user returns to the standard steps.
+  // 理论环属于标样图：进入 com 时暂存并清空（直通光图不得带叠加），回到
+  // 标准步骤时恢复。
+  if (s === 'com') {
+    if (prev !== 'com') {
+      stashedRings.value = rings.value
+      rings.value = []
+    }
+  } else if (prev === 'com') {
+    rings.value = stashedRings.value
+    stashedRings.value = []
+    // Geometry may have changed while away — re-derive in the background.
+    // 离开期间几何可能已变——后台重新计算一次。
+    if (sessionActive.value && setupForm.value.mode !== 'internal') {
+      void refreshRingOverlay()
+    }
+  }
   // Going BACK to the com step must show the direct-beam frame again (the
   // standard image may have replaced it on screen). / 返回 com 步骤时必须重新
   // 显示直通光图（屏幕上可能已换成标样图）。
@@ -2660,6 +2797,7 @@ function onCanvasRemove(pixel: { row: number; col: number }): void {
     }
   })
   if (bestIdx < 0) return
+  pushPeakUndo()
   peaks.value = peaks.value.filter((_, i) => i !== bestIdx)
   pushPeaksUpdate()
 }
@@ -2707,7 +2845,11 @@ async function handleRefine(payload: { passes: number }): Promise<void> {
     // longer silently poison the refinement. / 精修前已按当前几何自动重排环号：
     // 应用刷新后的峰表并提示修正数量——未点「刷新环号」的旧分配不会再悄悄
     // 毁掉精修。
-    if (Array.isArray(data.peaks)) applyPeaksResponse(data)
+    if (Array.isArray(data.peaks)) {
+      // Overlay is refreshed unconditionally at the end of this handler.
+      // 叠加在本处理末尾统一刷新。
+      applyPeaksResponse(data, { refreshOverlay: false })
+    }
     const refreshed = numberOrNull(data.rings_refreshed) ?? 0
     if (refreshed > 0) {
       toast.push({
@@ -2755,7 +2897,12 @@ async function refreshRingOverlay(): Promise<void> {
   if (setupForm.value.mode === 'internal') return
   try {
     const data = await submitAndWait('calibration', sessionPayload('ring_overlay'))
-    rings.value = normalizeRings(data.rings)
+    const next = normalizeRings(data.rings)
+    // On the com step the overlay belongs to the standard image — write the
+    // stash instead so the direct-beam frame stays clean.
+    // com 步骤上叠加属于标样图——写入暂存，保持直通光图干净。
+    if (step.value === 'com') stashedRings.value = next
+    else rings.value = next
   } catch {
     // Ring overlay is decorative — keep whatever is on screen.
     // 圆环叠加仅辅助显示，失败时保留现状。
@@ -2933,32 +3080,67 @@ const integ2dLayout = computed<Partial<PlotLayout>>(() => {
 
 // === Export / 导出 ===
 
-async function handleExportPoni(savePath: string): Promise<void> {
+/** Basename for the web download filename (server paths use / or \). */
+function baseName(filePath: string): string {
+  const parts = filePath.split(/[\\/]/)
+  return parts[parts.length - 1] || filePath
+}
+
+async function handleExportPoni(savePath: string | null): Promise<void> {
   if (!sessionActive.value) {
     toast.push({ title: t('calibration.export.title'), message: t('calibration.errors.noSession'), tone: 'error' })
     return
   }
   exporting.value = true
   try {
-    const data = await submitAndWait('calibration', sessionPayload('export_poni', { savePath }))
+    // Web mode: the browser cannot write server paths — autoSave to the
+    // server's temp dir, then pull the file back as a browser download (the
+    // BgSubtract / Transmission pattern). Desktop keeps the user's savePath.
+    // Web 模式：浏览器写不了服务器路径——先 autoSave 到服务器临时目录，
+    // 再把文件拉回成浏览器下载（同 BgSubtract / Transmission 的做法）；
+    // 桌面端仍按用户输入的路径保存。
+    const data = await submitAndWait(
+      'calibration',
+      sessionPayload('export_poni', savePath ? { savePath } : { autoSave: true }),
+    )
+    // savePath first: the backend appends a missing .poni extension, so the
+    // echoed path is where the file ACTUALLY landed, not the raw input.
+    // savePath 优先：后端会补全缺失的 .poni 后缀，回显路径是文件真实落盘
+    // 位置，而非原始输入。
+    const echoed = stringOrNull(data.savePath) ?? stringOrNull(data.path) ?? stringOrNull(data.saved_path) ?? savePath ?? ''
     exportResult.value = {
-      // savePath first: the backend appends a missing .poni extension, so the
-      // echoed path is where the file ACTUALLY landed, not the raw input.
-      // savePath 优先：后端会补全缺失的 .poni 后缀，回显路径是文件真实落盘
-      // 位置，而非原始输入。
-      path: stringOrNull(data.savePath) ?? stringOrNull(data.path) ?? stringOrNull(data.saved_path) ?? savePath,
+      path: echoed,
       citation: normalizeCitation(data.citation),
     }
-    toast.push({
-      title: t('calibration.export.title'),
-      // Default-distance geometry (internal standard, no ring value) → the
-      // success toast must repeat the annotation note (user request).
-      // 默认距离几何（内标、无环数值）→ 成功 toast 须重复标注提示（用户要求）。
-      message: ringDistDefaulted.value
-        ? `${t('calibration.export.saved')} ${t('calibration.ring.exportToastNote', { mm: ringDefaultDistText.value })}`
-        : t('calibration.export.saved'),
-      tone: 'success',
-    })
+    if (!transport.isDesktop() && echoed) {
+      try {
+        await transport.downloadFile(echoed, baseName(echoed))
+        toast.push({
+          title: t('calibration.export.title'),
+          message: ringDistDefaulted.value
+            ? `${t('calibration.export.downloaded')} ${t('calibration.ring.exportToastNote', { mm: ringDefaultDistText.value })}`
+            : t('calibration.export.downloaded'),
+          tone: 'success',
+        })
+      } catch {
+        toast.push({
+          title: t('calibration.export.title'),
+          message: t('calibration.export.downloadFailed', { file: baseName(echoed) }),
+          tone: 'error',
+        })
+      }
+    } else {
+      toast.push({
+        title: t('calibration.export.title'),
+        // Default-distance geometry (internal standard, no ring value) → the
+        // success toast must repeat the annotation note (user request).
+        // 默认距离几何（内标、无环数值）→ 成功 toast 须重复标注提示（用户要求）。
+        message: ringDistDefaulted.value
+          ? `${t('calibration.export.saved')} ${t('calibration.ring.exportToastNote', { mm: ringDefaultDistText.value })}`
+          : t('calibration.export.saved'),
+        tone: 'success',
+      })
+    }
   } catch (err) {
     toastError(t('calibration.export.title'), err, t('calibration.title'))
   } finally {

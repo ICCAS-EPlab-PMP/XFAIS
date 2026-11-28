@@ -47,7 +47,13 @@
             <span>{{ t('business.advancedOptions.title') }}</span>
           </div>
           <div v-show="advancedExpanded" class="i1d-collapsible-body">
-            <AdvancedOptionsForm v-model="advancedOptions" :show-integration-method="true" :hide-unit="true" :bare="true" />
+            <AdvancedOptionsForm
+              :model-value="advancedOptions"
+              :show-integration-method="true"
+              :hide-unit="true"
+              :bare="true"
+              @update:model-value="onAdvancedOptionsUpdate"
+            />
           </div>
         </div>
 
@@ -116,6 +122,12 @@
               >
                 {{ t('business.fileSelection.importFolder') }}
               </button>
+              <RemotePickerButton mode="files" @picked="paths => applySelectedFilePaths(paths)" />
+              <ServerPickerButton
+                v-if="!transport.isDesktop()"
+                mode="files"
+                @picked="paths => applySelectedFilePaths(paths)"
+              />
               <label class="i1d-toggle-label">
                 <input v-model="isRecursive" type="checkbox" />
                 <span>{{ t('business.fileSelection.recursive') }}</span>
@@ -322,11 +334,14 @@ import { useTransport } from '@/lib/transport'
 import { useSettings } from '@/lib/settings'
 import { createImportDropZone, extensionsFromFilters } from '@/lib/fileDrop'
 import { testIds } from '@/lib/testIds'
+import { downloadServerPaths } from '@/lib/download'
 import { COLORMAP_PRESETS, COLORMAP_DISPLAY_NAMES, resolveColorbarGradient } from '@/lib/chart-utils'
 import type { ColormapName } from '@/lib/chart-utils'
 
 import GeometryForm from '@/components/business/GeometryForm.vue'
 import type { GeometryParams } from '@/components/business/GeometryForm.vue'
+import RemotePickerButton from '@/components/business/RemotePickerButton.vue'
+import ServerPickerButton from '@/components/business/ServerPickerButton.vue'
 import MaskBuilderForm from '@/components/business/MaskBuilderForm.vue'
 import type { MaskConfig } from '@/components/business/MaskBuilderForm.vue'
 import PolarizationForm from '@/components/business/PolarizationForm.vue'
@@ -469,6 +484,26 @@ function onUnitChange(event: Event): void {
   Object.assign(advancedOptions, { unit: val, radialMin: null, radialMax: null })
 }
 
+/**
+ * Merge the child form's emit into the reactive options object.
+ * 把子表单回传的选项合并进响应式对象。
+ *
+ * Do NOT bind `v-model` to `advancedOptions`: it is a `reactive()` const, so the
+ * compiler rewrites `v-model` into `let` + `advancedOptions = $event`, and the
+ * child emits a plain spread copy — the reactive proxy is then replaced by a
+ * plain object, silently killing every downstream dependency (x-axis unit
+ * label / chart axis title froze after touching any advanced option, the
+ * 2026-10-29 "unit doesn't follow" report). Merging keeps the proxy identity.
+ * 不要对 `advancedOptions` 用 `v-model`：它是 `reactive()` 常量，编译器会把
+ * `v-model` 改写成 `let` + `advancedOptions = $event`，而子组件回传的是普通
+ * 展开副本——响应式代理被普通对象替换，所有下游依赖（x 轴单位标签 / 图表轴
+ * 标题）在用户动过任一高级选项后静默失效，即 2026-10-29「单位不跟随」故障。
+ * 改为合并赋值，保留代理身份。
+ */
+function onAdvancedOptionsUpdate(next: AdvancedOptions): void {
+  Object.assign(advancedOptions, next)
+}
+
 // === Form state / 表单状态 ===
 
 const geometryParams = ref<GeometryParams>({
@@ -519,6 +554,7 @@ const advancedOptions = reactive<AdvancedOptions>({
   unit: 'q_A',
   correctSolidAngle: true,
   dropEmptyBins: true,
+  normalizeMax: false,
   algorithm: 'splitpixel',
   integrator: 'ng',
 })
@@ -1186,6 +1222,7 @@ async function handleRun(): Promise<void> {
       unit: advancedOptions.unit,
       correctSolidAngle: advancedOptions.correctSolidAngle,
       dropEmptyBins: advancedOptions.dropEmptyBins,
+      normalizeMax: advancedOptions.normalizeMax ?? false,
       algorithm: advancedOptions.algorithm ?? 'splitpixel',
       integrator: advancedOptions.integrator ?? 'ng',
     },
@@ -1205,7 +1242,7 @@ async function handleRun(): Promise<void> {
     // 后端返回 { status, results: [{ radial, intensity, filename }] }
     // 需要映射 filename → label 供 LineChart 使用
     cleanupResult = transport.onTaskResult(response.taskId, (payload) => {
-      const rawResults = payload.data as { results?: IntegrationResultItem[] }
+      const rawResults = payload.data as { results?: IntegrationResultItem[]; normalizeWarnings?: string[] }
       const results = rawResults?.results ?? (Array.isArray(payload.data) ? payload.data as IntegrationResultItem[] : [])
       const validResults = results.filter(isValidCurve)
 
@@ -1219,6 +1256,21 @@ async function handleRun(): Promise<void> {
           tone: 'error',
         })
         return
+      }
+
+      // Max-intensity normalization: report groups skipped (non-positive max).
+      // 最大强度归一化：提示被跳过的组（最大强度非正）。
+      const normalizeSkipped = Array.isArray(rawResults?.normalizeWarnings)
+        ? rawResults.normalizeWarnings
+        : []
+      if (advancedOptions.normalizeMax === true && normalizeSkipped.length > 0) {
+        toast.push({
+          title: t('business.normalizeMaxSkippedTitle'),
+          message: t('business.normalizeMaxSkipped', {
+            names: normalizeSkipped.slice(0, 5).join(', '),
+          }),
+          tone: 'warning',
+        })
       }
 
       resultCurves.value = validResults.map((r) => ({
@@ -1296,14 +1348,37 @@ async function handleExport(payload: { format: ExportFormat; path: string; mode:
     })
 
     const removeOk = transport.onTaskResult(response.taskId, (r) => {
-      const data = r.data as { success?: boolean; error?: string; path?: string }
+      const data = r.data as {
+        success?: boolean
+        error?: string
+        path?: string
+        output_files?: string[]
+      }
       if (data?.success) {
         exportedOnce.value = true
+        // Web mode: the backend wrote into the session temp tree; fetch each
+        // file back through /api/download (desktop users open the saved path).
+        // web 模式：后端写进会话临时目录，逐个经 /api/download 取回；
+        // 桌面模式用户直接去保存路径拿。
+        const webFiles = transport.isDesktop() ? [] : data.output_files ?? []
         toast.push({
           title: t('integrate1d.exportTitle'),
-          message: `${payload.format.toUpperCase()} → ${data.path ?? payload.path}`,
+          message: webFiles.length
+            ? t('business.downloads.exportedFiles', { count: webFiles.length })
+            : `${payload.format.toUpperCase()} → ${data.path ?? payload.path}`,
           tone: 'success',
         })
+        downloadServerPaths(
+          webFiles,
+          (serverPath, name) => transport.downloadFile(serverPath, name),
+          (_serverPath, name) => {
+            toast.push({
+              title: t('integrate1d.errorTitle'),
+              message: t('business.downloads.failed', { name }),
+              tone: 'error',
+            })
+          },
+        )
       } else {
         toast.push({
           title: t('integrate1d.errorTitle'),

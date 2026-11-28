@@ -40,6 +40,49 @@ export interface AgentConfirmRequest {
 export const pendingConfirm = ref<AgentConfirmRequest | null>(null)
 
 /**
+ * Run-mode question (2026-11-04): before a presentable task the backend asks
+ * the user whether to WATCH it in the page or run it silently in the
+ * background. Rendered by AgentConfirmHost as a two-button dialog; the
+ * backend's own timeout (bridge side) is the hard stop, this is just the UI.
+ * 运行方式提问：可展示型任务执行前，后端询问用户「前台展示」还是「后台处理」。
+ * AgentConfirmHost 渲染为双按钮弹窗；桥侧的等待上限才是硬超时。
+ */
+export interface AgentChoiceRequest {
+  reqId: string
+  message: string
+  note?: string
+  choices: { value: string; label: string; primary?: boolean }[]
+}
+
+export const pendingChoice = ref<AgentChoiceRequest | null>(null)
+
+/** Foreground-task pulse (progress / images / result preview) for the page. */
+export interface AgentTaskSeries {
+  x: number[]
+  y: number[]
+  label: string
+}
+
+export interface AgentTaskPulseState {
+  taskId: string
+  route: string
+  status: 'running' | 'done' | 'error'
+  progress: number
+  message: string
+  images: string[]
+  summary: string
+  series: AgentTaskSeries | null
+  startedAt: number
+}
+
+export const agentTaskPulse = ref<AgentTaskPulseState | null>(null)
+
+/** Close the pulse card (user dismissed it). / 用户关闭任务浮窗。 */
+export function dismissAgentTaskPulse(): void {
+  agentTaskPulse.value = null
+}
+
+/**
  * Agent-activity lamp (2026-10-25): the WS link itself is ALWAYS live in the
  * AI build (that just means "controllable"), so the honest "an agent is
  * operating me" signal is recency — true while an agent command arrived
@@ -145,10 +188,18 @@ async function connect(): Promise<void> {
     }
     if (data.type === 'agent_command') {
       void handleCommand(String(data.req_id ?? ''), String(data.command ?? ''), data.payload)
+    } else if (data.type === 'agent_task_event') {
+      handleTaskEvent(data)
     }
   }
   ws.onclose = (): void => {
     if (socket === ws) socket = null
+    // A dialog whose link died can never be answered; close it instead of
+    // leaving a modal that does nothing (the backend already fell back to
+    // background on its own timeout).
+    // 链路断开的弹窗永远等不到回答——直接关掉（后端已按后台收尾）。
+    if (pendingChoice.value) settleChoice?.('background', true)
+    if (pendingConfirm.value) resolveConfirm(false)
     scheduleReconnect()
   }
   ws.onerror = (): void => {
@@ -496,6 +547,160 @@ export function resolveConfirm(confirmed: boolean): void {
   resolver?.({ confirmed })
 }
 
+// ── Run-mode question / 运行方式提问 ──────────────────────────────────────────
+
+let settleChoice: ((mode: string, timedOut: boolean) => void) | null = null
+let choiceTimer: number | null = null
+
+/**
+ * `run_mode` (bridge-internal, agents cannot invoke it): ask the user whether
+ * to show this task in the page or run it silently. Resolves with
+ * { mode, timedOut }; no click before the deadline ⇒ background.
+ * `run_mode`（桥内部命令，agent 无法调用）：询问用户「前台展示/后台处理」；
+ * 超时未点击 ⇒ 后台。
+ */
+function commandRunMode(reqId: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const message =
+    typeof payload.message === 'string' && payload.message.trim()
+      ? payload.message.trim()
+      : 'AI 助手要执行一个任务：前台展示还是后台处理？'
+  const timeoutS =
+    typeof payload.timeout_s === 'number' && payload.timeout_s > 0 ? payload.timeout_s : 20
+  return new Promise((resolve) => {
+    const settle = (mode: string, timedOut: boolean): void => {
+      if (choiceTimer !== null) {
+        window.clearTimeout(choiceTimer)
+        choiceTimer = null
+      }
+      pendingChoice.value = null
+      settleChoice = null
+      resolve({ mode, timedOut })
+    }
+    settleChoice = settle
+    pendingChoice.value = {
+      reqId,
+      message,
+      note: '前台展示会实时显示处理进度与图像；后台处理不打扰界面（类似命令行）。',
+      choices: [
+        { value: 'foreground', label: '前台展示', primary: true },
+        { value: 'background', label: '后台处理' },
+      ],
+    }
+    if (choiceTimer !== null) window.clearTimeout(choiceTimer)
+    choiceTimer = window.setTimeout(() => settle('background', true), timeoutS * 1000)
+  })
+}
+
+/** Called by AgentConfirmHost when the user picks one of the choices. */
+export function resolveChoice(mode: string): void {
+  settleChoice?.(mode, false)
+}
+
+// ── Foreground task pulse / 前台任务浮窗数据 ─────────────────────────────────
+
+const MAX_PULSE_IMAGES = 4
+const MAX_PULSE_POINTS = 400
+
+/** Down-sample (x, y) pairs for the in-page preview chart. */
+function seriesOf(x: unknown, y: unknown, label: string): AgentTaskSeries | null {
+  if (!Array.isArray(x) || !Array.isArray(y) || x.length < 2 || y.length < 2) return null
+  const n = Math.min(x.length, y.length)
+  const step = Math.max(1, Math.ceil(n / MAX_PULSE_POINTS))
+  const xs: number[] = []
+  const ys: number[] = []
+  for (let i = 0; i < n; i += step) {
+    if (typeof x[i] === 'number' && typeof y[i] === 'number') {
+      xs.push(x[i] as number)
+      ys.push(y[i] as number)
+    }
+  }
+  return xs.length >= 2 ? { x: xs, y: ys, label } : null
+}
+
+/**
+ * Extract the most representative curve from a task result so the pulse card
+ * can plot it (integration → radial/azimuth curves; cake → first trace).
+ * 从任务结果里挑一条最有代表性的曲线，供浮窗直接画图（积分→径向/方位角曲线；
+ * cake→首条 trace）。
+ */
+function seriesFromResult(data: unknown): AgentTaskSeries | null {
+  if (!data || typeof data !== 'object') return null
+  const rec = data as Record<string, unknown>
+  const results = Array.isArray(rec.results) ? rec.results : []
+  const first = results.length > 0 ? (results[0] as Record<string, unknown>) : null
+  if (first) {
+    const label = typeof first.filename === 'string' ? first.filename : ''
+    return (
+      seriesOf(first.radial, first.intensity, label || 'I(q)') ??
+      seriesOf(first.chi, first.intensity, label || 'I(χ)')
+    )
+  }
+  const traces = Array.isArray(rec.traces) ? rec.traces : []
+  const trace = traces.length > 0 ? (traces[0] as Record<string, unknown>) : null
+  if (trace) {
+    return seriesOf(trace.x, trace.y, typeof trace.name === 'string' ? trace.name : 'cake')
+  }
+  const folded = seriesOf(rec.chi, rec.intensity, 'I(χ)')
+  if (folded) return folded
+  return seriesOf(rec.radial, rec.intensity, 'I(q)')
+}
+
+/** Apply one mirrored task frame (start / progress / image / done / error). */
+function handleTaskEvent(frame: Record<string, unknown>): void {
+  const taskId = String(frame.task_id ?? '')
+  const event = String(frame.event ?? '')
+  if (!taskId || !event) return
+  // A mirrored task means an agent is operating this instance right now —
+  // keep the edge glow / fab halo honest for the whole run.
+  // 有镜像任务帧 ⇒ agent 正在操作：边缘光与悬浮球光晕延续到任务结束。
+  markAgentActivity()
+  if (event === 'start') {
+    agentTaskPulse.value = {
+      taskId,
+      route: String(frame.route ?? ''),
+      status: 'running',
+      progress: 0,
+      message: '准备中…',
+      images: [],
+      summary: '',
+      series: null,
+      startedAt: Date.now(),
+    }
+    return
+  }
+  const current = agentTaskPulse.value
+  // Late frames from a previous run (user dismissed, or a new run started)
+  // must never reopen or corrupt the card.
+  // 上一轮的迟到帧（已关闭或已开始新一轮）不得重新打开或污染浮窗。
+  if (!current || current.taskId !== taskId) return
+  if (event === 'progress') {
+    const progress = typeof frame.progress === 'number' ? frame.progress : current.progress
+    current.progress = Math.max(0, Math.min(1, progress > 1 ? progress / 100 : progress))
+    if (typeof frame.message === 'string' && frame.message) current.message = frame.message
+    return
+  }
+  if (event === 'image') {
+    if (current.images.length >= MAX_PULSE_IMAGES) return
+    const data = typeof frame.data === 'string' ? frame.data : ''
+    if (!data || data.length > 8_000_000) return
+    const mime = typeof frame.mime === 'string' ? frame.mime : 'image/png'
+    current.images.push(`data:${mime};base64,${data}`)
+    return
+  }
+  if (event === 'done') {
+    current.status = 'done'
+    current.progress = 1
+    current.message = '已完成'
+    current.summary = typeof frame.summary === 'string' ? frame.summary : ''
+    current.series = seriesFromResult(frame.data)
+    return
+  }
+  if (event === 'error') {
+    current.status = 'error'
+    current.message = typeof frame.message === 'string' ? frame.message : '任务失败'
+  }
+}
+
 async function handleCommand(
   reqId: string,
   command: string,
@@ -527,6 +732,9 @@ async function handleCommand(
       case 'confirm':
         data = await commandConfirm(reqId, payload)
         break
+      case 'run_mode':
+        data = await commandRunMode(reqId, payload)
+        break
       case 'navigate':
         data = await commandNavigate(payload)
         break
@@ -541,7 +749,7 @@ async function handleCommand(
     // context. Best-effort: a context failure must not fail the command.
     // 除 state（本身就是全量）与 navigate（回复已是全量 state）外，每次回复
     // 都附态势；失败不影响命令本身。
-    if (command !== 'state' && command !== 'navigate') {
+    if (command !== 'state' && command !== 'navigate' && command !== 'run_mode') {
       try {
         data.context = await situationContext()
       } catch {

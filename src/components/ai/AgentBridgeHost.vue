@@ -10,12 +10,14 @@
  * link presence).
  *
  * 外部 agent 桥宿主（仅 AI 构建）：在组件挂载时启动常驻 agent WebSocket
- * 链路；确认弹窗挂在这里；外部 agent 正在操作本实例时渲染边缘微弱蓝光。
+ * 链路；确认弹窗与「前台任务浮窗」挂在这里；外部 agent 正在操作本实例时
+ * 渲染边缘微弱蓝光。
  */
 
 import { onMounted } from 'vue'
 import { agentActive, startAgentLink } from '@/lib/agentLink'
 import AgentConfirmHost from '@/components/ai/AgentConfirmHost.vue'
+import AgentTaskPulse from '@/components/ai/AgentTaskPulse.vue'
 
 onMounted(() => {
   startAgentLink()
@@ -25,6 +27,7 @@ onMounted(() => {
 <template>
   <div v-if="agentActive" class="agent-glow" aria-hidden="true" />
   <AgentConfirmHost />
+  <AgentTaskPulse />
 </template>
 
 <style scoped>

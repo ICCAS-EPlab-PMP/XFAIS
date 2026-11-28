@@ -9,7 +9,7 @@
  * the substitution x = c + s sinh(u), which concentrates nodes near the
  * peak while still covering the extremely wide Lorentzian tails.
  */
-import type { PeakFnId } from '../shared/registry'
+import { PEAK_FN_MAP, type PeakFnId } from '../shared/registry'
 import { peakValue, WIDTH_FLOOR } from './models'
 import { faddeevaRe } from './special'
 
@@ -28,7 +28,19 @@ function scaleFor(fn: PeakFnId, p: ArrayLike<number>): number {
   const a2 = Math.abs(p[2] ?? 0)
   const a3 = Math.abs(p[3] ?? 0)
   let s = Math.max(a2, WIDTH_FLOOR)
-  // EMG/GMG/HVL/NLC use a3 as an additional width-like scale.
+  // Every width-like parameter sizes the peak: a2 plus each secondary width
+  // the registry marks 'autoWidth' (the Voigt's Lorentz HWHM) …
+  // WHY (2026-11-25): looking at a2 alone reported FWHM = 0 and area ~ 0 for a
+  // Voigt at its pure Lorentzian limit (sigma at the floor, Lorentz width 0.6,
+  // R2 0.99995): the search window was ±4e-10 around the centre.
+  // 多宽度峰的每个宽度参数都要计入搜索尺度，否则纯洛伦兹极限的 Voigt 会报 FWHM=0。
+  const meta = PEAK_FN_MAP.get(fn)
+  if (meta) {
+    for (let j = 2; j < meta.params.length; j += 1) {
+      if (meta.params[j].init === 'autoWidth') s = Math.max(s, Math.abs(p[j] ?? 0))
+    }
+  }
+  // … and the chromatography tau of EMG/GMG/HVL/NLC.
   if (fn === 'emg' || fn === 'gmg' || fn === 'hvl' || fn === 'nlc') {
     s = Math.max(s, a3)
   }

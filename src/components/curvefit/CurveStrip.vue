@@ -2,9 +2,10 @@
 /**
  * 底部曲线条（2026-10-23 用户要求：多条数据希望有如其他模块缩略图一样的
  * 功能，但缩略图改为信息展示、不要太复杂）。每条曲线一个信息片：名称 ·
- * 点数 · 状态（待拟合 / 拟合中 / R² / 失败）；点击 = 切换为参考曲线（已拟
- * 合的连模型与曲线一起恢复，即「点击某一条来观看效果」）；✕ = 从队列移除。
- * 无图像渲染，纯文字信息。
+ * 点数 · 状态（待拟合 / 拟合中 / R² / 失败）；点击 = 在图上查看该曲线
+ * （已拟合的连模型与曲线一起恢复，即「点击某一条来观看效果」）；✕ = 从队列
+ * 移除。无图像渲染，纯文字信息（真正的缩略图在「批量拟合」步骤面板里）。
+ * 2026-11-25：查看某条批量曲线时，置顶的基准信息片变为「返回」入口。
  */
 import { computed } from 'vue'
 import AppIcon from './AppIcon.vue'
@@ -40,6 +41,13 @@ const items = computed<StripItem[]>(() =>
   }),
 )
 
+/** Pinned chip text: the reference's name — also while a batch curve is on
+ *  the bench (sp.meta.title is the VIEWED curve then). */
+const refName = computed(() =>
+  batch.viewingId.value !== null ? (batch.refTitle.value ?? '基准曲线') : sp.meta.title,
+)
+const viewing = computed(() => batch.viewingId.value !== null)
+
 function statusTag(it: StripItem): string {
   if (it.status === 'running') return '拟合中'
   if (it.status === 'done') return it.r2 !== undefined ? `R² ${fmtSig(it.r2, 5)}` : '完成'
@@ -56,20 +64,29 @@ function statusTag(it: StripItem): string {
       <span class="cs-count">{{ items.length }}</span>
     </span>
     <div class="cs-list">
-      <!-- Working (reference) curve: display-only chip pinned first. /
-           工作（参考）曲线：置顶的只读信息片。 -->
-      <span v-if="sp.ready.value" class="cs-chip cs-chip--work" :title="sp.meta.title">
+      <!-- Reference (working) curve chip, pinned first. While a batch curve
+           is on the bench (2026-11-25) it becomes the way BACK to it. /
+           基准（参考）曲线信息片置顶；查看批量曲线时它即「返回基准」的入口。 -->
+      <button
+        v-if="sp.ready.value"
+        type="button"
+        class="cs-chip cs-chip--work"
+        :class="{ 'is-return': viewing }"
+        :title="viewing ? `返回基准曲线 ${refName}` : refName"
+        :disabled="!viewing"
+        @click="batch.returnToReference()"
+      >
         <span class="cs-dot" />
-        <span class="cs-name">{{ sp.meta.title }}</span>
-        <span class="cs-meta">参考曲线</span>
-      </span>
+        <span class="cs-name">{{ refName }}</span>
+        <span class="cs-meta">{{ viewing ? '← 返回基准' : '参考曲线' }}</span>
+      </button>
       <button
         v-for="it in items"
         :key="it.id"
         type="button"
         class="cs-chip"
-        :class="`cs-chip--${it.status}`"
-        :title="it.error ?? `${it.name} · ${it.n} 点 · 点击切换为参考曲线`"
+        :class="[`cs-chip--${it.status}`, { 'is-viewing': batch.viewingId.value === it.id }]"
+        :title="it.error ?? `${it.name} · ${it.n} 点 · 点击在图上查看`"
         :disabled="batch.running.value"
         @click="batch.loadCurveIntoSession(it.id)"
       >
@@ -143,9 +160,26 @@ function statusTag(it: StripItem): string {
   text-align: left;
 }
 .cs-chip--work {
-  cursor: default;
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+/* Informational only while the reference itself is on the bench: it must
+   not look disabled. */
+.cs-chip--work:disabled {
+  opacity: 1;
+}
+/* Reference chip while a batch curve is viewed: it is the way back. */
+.cs-chip--work.is-return {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 600;
+}
+.cs-chip--work.is-return:hover {
+  border-color: var(--accent);
+}
+.cs-chip.is-viewing {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .cs-dot {
   width: 7px;

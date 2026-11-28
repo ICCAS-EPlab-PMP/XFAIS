@@ -112,6 +112,15 @@ export interface CalibPeak {
 export interface CalibRing {
   ring: number
   points: number[][]
+  /**
+   * Ring contour as SEPARATE polylines (backend `segments`, v0.3.5): a ring
+   * extending beyond the frame comes back as several arcs — stroking them as
+   * one polyline bridges the gaps with straight lines across the canvas.
+   * Absent → fall back to the flat `points`.
+   * 环等值线的分段折线（后端 segments，v0.3.5）：超出画布的环会返回多段弧，
+   * 按一条折线画会在段间连出横穿画布的直线；缺失时回退扁平 points。
+   */
+  segments?: number[][][]
 }
 
 /** A ring-pick guide point (ring mode): y = row, x = col. */
@@ -218,11 +227,11 @@ const props = withDefaults(defineProps<{
   comCenter?: { x: number; y: number } | null
   /**
    * Mask-overlay display style (shared preference, see src/lib/maskDisplay.ts):
-   * 'red' translucent red tiles (default) / 'white' opaque white /
+   * 'white' opaque white (default) / 'red' translucent red tiles /
    * 'violet' 5%-opacity deep violet. Only affects the coarse grid — the
    * com-centre crosshair is a RESULT marker and stays cyan.
-   * 掩膜叠加显示风格（共享偏好，见 src/lib/maskDisplay.ts）：'red' 半透明
-   * 淡红方块（默认）/ 'white' 不透明纯白 / 'violet' 5% 透明度深紫。仅作用于
+   * 掩膜叠加显示风格（共享偏好，见 src/lib/maskDisplay.ts）：'white' 不透明
+   * 纯白（默认）/ 'red' 半透明淡红方块 / 'violet' 5% 透明度深紫。仅作用于
    * 粗网格——质心十字是结果标记，保持青色。
    */
   maskStyle?: MaskDisplayStyle
@@ -236,7 +245,7 @@ const props = withDefaults(defineProps<{
   regionMode: null,
   comRegion: null,
   comCenter: null,
-  maskStyle: 'red',
+  maskStyle: 'white',
 })
 
 const emit = defineEmits<{
@@ -762,31 +771,42 @@ function drawOverlay(): void {
   // Ring polylines: one hue per ring index. points are [y, x] (row, col).
   // 环折线：每个环一种颜色。点为 [y, x]（行, 列）。
   props.rings.forEach((ring, idx) => {
-    if (!ring.points || ring.points.length < 2) return
+    // One STROKE per contour segment: a ring clipped by the frame is several
+    // arcs (backend `segments`); a single path would bridge the arcs with
+    // straight lines across the canvas (v0.3.5 fix).
+    // 每段等值线单独描一次：被画布裁切的环是多段弧（后端 segments），
+    // 单一路径会把弧段间空隙连成横穿画布的直线（v0.3.5 修复）。
+    const segs: number[][][] = ring.segments && ring.segments.length
+      ? ring.segments
+      : (ring.points ? [ring.points] : [])
+    if (!segs.length) return
     ctx.strokeStyle = ringColor(idx)
     ctx.lineWidth = lineW
-    ctx.beginPath()
-    let started = false
-    for (const pt of ring.points) {
-      const y = pt[0]
-      const x = pt[1]
-      if (
-        !Number.isFinite(x) || !Number.isFinite(y) ||
-        x < x0 - margin || x > x1 + margin || y < y0 - margin || y > y1 + margin
-      ) {
-        // Outside the visible region (or a gap marker): break the polyline.
-        // 屏外（或断点标记）：断开折线。
-        started = false
-        continue
+    for (const seg of segs) {
+      if (!seg || seg.length < 2) continue
+      ctx.beginPath()
+      let started = false
+      for (const pt of seg) {
+        const y = pt[0]
+        const x = pt[1]
+        if (
+          !Number.isFinite(x) || !Number.isFinite(y) ||
+          x < x0 - margin || x > x1 + margin || y < y0 - margin || y > y1 + margin
+        ) {
+          // Outside the visible region (or a gap marker): break the polyline.
+          // 屏外（或断点标记）：断开折线。
+          started = false
+          continue
+        }
+        if (!started) {
+          ctx.moveTo(x, y)
+          started = true
+        } else {
+          ctx.lineTo(x, y)
+        }
       }
-      if (!started) {
-        ctx.moveTo(x, y)
-        started = true
-      } else {
-        ctx.lineTo(x, y)
-      }
+      ctx.stroke()
     }
-    ctx.stroke()
   })
 
   // Ring-pick guide: dashed preview circle fitted through the guide points,

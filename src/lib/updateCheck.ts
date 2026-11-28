@@ -127,12 +127,11 @@ export async function fetchLatestRelease(): Promise<LatestReleaseInfo | null> {
   return null
 }
 
-/**
- * AI 辅助版更新通道：仅 OSS latest-ai.json（AI 版只在 OSS 发布，无 GitHub
- * 兜底）。文件缺失（尚未发过 AI 版）视为无更新，返回 null 而非报错。
- * AI-assisted channel: OSS latest-ai.json only. A missing file (no AI release
- * yet) is "no update", not an error.
- */
+// AI 辅助版通道：仅 OSS latest-ai.json（AI 版只在 OSS 发布，无 GitHub 兜底）。
+// 缺文件/无版本号返回 null（= 尚无 AI 版发布）。普通版首页也展示该通道的
+// 检查/下载入口，让普通版用户一键跳到 AI 版（2026-10-26 用户需求）。
+// AI-assisted channel: OSS latest-ai.json only (no GitHub fallback). Surfaces
+// in the NORMAL build's home too, so normal users can hop to the AI build.
 export async function fetchLatestAiRelease(): Promise<LatestReleaseInfo | null> {
   try {
     const resp = await fetchWithTimeout(`${OSS_LATEST_AI_URL}?t=${Date.now()}`, { cache: 'no-store' })

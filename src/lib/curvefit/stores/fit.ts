@@ -15,6 +15,7 @@ import type {
   RobustMethod,
 } from '@/lib/pwcore/shared/types'
 import { platform } from '../platform/platform'
+import { BASELINE_FN_MAP, type BaselineFnMeta } from '@/lib/pwcore/shared/registry'
 import { usePeaks } from '../stores/peaks'
 import { useSpectrum } from '../stores/spectrum'
 import { useUi, type StepId } from '../stores/ui'
@@ -116,6 +117,22 @@ function toPlainOptions(o: FitOptions): FitOptions {
   }
 }
 
+/**
+ * The joint baseline the engine fits — the SAME definition the chart draws
+ * into the 拟合 envelope (plotController.refreshChart). Keep the two predicates
+ * identical or the drawn model and the fitted model drift apart.
+ * 引擎参与拟合的联合基线判定——与图上「拟合」包络所用的判定逐字一致，二者
+ * 不一致就会出现“画的模型 ≠ 拟合的模型”。
+ */
+function jointBaselineMeta(): BaselineFnMeta | null {
+  const bl = usePeaks().baseline
+  if (!bl.enabled || bl.fn === 'none') return null
+  return BASELINE_FN_MAP.get(bl.fn) ?? null
+}
+
+/** Scan vector the "not subtracted" notice was last shown for (no toast spam). */
+let scanNoticeFor: Float64Array | null = null
+
 function buildRequest(enabledOnly: PeakSpec[], jobId: string): Parameters<typeof platform.fit>[0] | null {
   const sp = useSpectrum()
   const xv = sp.x.value
@@ -152,6 +169,23 @@ function buildRequest(enabledOnly: PeakSpec[], jobId: string): Parameters<typeof
     }
   }
 
+  // An uncommitted 自动扫描 baseline is PREPROCESSING: it is drawn as a preview
+  // but never reaches the engine. Say so once per scan curve so the dashed
+  // preview cannot silently mislead the user about what is being fitted.
+  // 未扣除的自动扫描基线属预处理：图上只作预览，绝不进引擎。每条扫描曲线提示
+  // 一次，避免虚线预览让用户误以为它参与了拟合。
+  const blMeta = jointBaselineMeta()
+  const scan = pk.scanBase.value
+  if (scan && scan.length === yv.length && scanNoticeFor !== scan) {
+    scanNoticeFor = scan
+    pushToast(
+      'info',
+      blMeta
+        ? `扫描基线尚未扣除，未参与联合拟合；本次拟合使用参数化基线（${blMeta.name}）+ 原始数据`
+        : '扫描基线尚未扣除，未参与联合拟合；本次拟合不含基线，直接用原始数据',
+    )
+  }
+
   return {
     jobId,
     x: xv,
@@ -163,7 +197,7 @@ function buildRequest(enabledOnly: PeakSpec[], jobId: string): Parameters<typeof
       fn: pk.baseline.fn,
       p: { ...pk.baseline.p },
       locked: { ...pk.baseline.locked },
-      enabled: pk.baseline.enabled && pk.baseline.fn !== 'none',
+      enabled: blMeta !== null,
     },
     options: toPlainOptions(options),
     stream: true,
@@ -349,7 +383,10 @@ function applyResult(res: FitResult, preSnap: ModelSnapshot | null, announce = t
     const r = byId.get(live.id)
     if (r) live.p = { ...r.p }
   }
-  if (pk.baseline.enabled && pk.baseline.fn !== 'none') {
+  // Write back exactly the baseline the engine used — the chart draws its
+  // envelope from these same params. / 只回写引擎真正使用的基线参数，图上包络
+  // 也画同一份参数。
+  if (jointBaselineMeta()) {
     pk.baseline.p = { ...res.baselineP }
   }
   pk.setResultMap(byId)
@@ -458,12 +495,65 @@ export function resetFitState(): void {
   runningJob.value = null
   preFitSnapshot = null
   pendingEvents = []
+  // Drop any pending post-placement refit together with the session.
+  // 清空会话时一并丢弃待触发的放峰补拟合。
+  if (addFitTimer !== null) {
+    clearTimeout(addFitTimer)
+    addFitTimer = null
+  }
+  addFitWaiting = false
   telemetry.iter = 0
   telemetry.chi2 = Number.NaN
   telemetry.r2 = Number.NaN
   telemetry.viol = 0
   telemetry.fnEval = 0
   telemetry.timeMs = 0
+}
+
+/**
+ * Refit after a peak is added on the fit / report chart steps (2026-11-25
+ * user request #4). Kept SEPARATE from the Adjust-Fit watcher: it runs once
+ * per placement burst (350 ms debounce), stays on the current step, and waits
+ * out an in-flight fit instead of piling onto it (pending flag + status watch).
+ * Never fires when no fit result exists yet or when Adjust-Fit already refits.
+ * 拟合/报告步图上放峰后的自动补拟合（2026-11-25 用户意见 4）。与 Adjust-Fit
+ * 侦听器相互独立：一次连续放峰只补一轮拟合（350ms 防抖），不切换步骤；正有
+ * 拟合在跑时先记 pending，等它结束后再跑。尚无拟合结果或 Adjust-Fit 已开启时
+ * 不触发，避免重复。
+ */
+let addFitTimer: ReturnType<typeof setTimeout> | null = null
+/** A scheduled refit is waiting for the currently running fit to settle. */
+let addFitWaiting = false
+
+watch(status, (s) => {
+  if (s !== 'idle' || !addFitWaiting) return
+  addFitWaiting = false
+  if (autoRefit.value || !lastResult.value) return
+  if (usePeaks().enabledPeaks.value.length > 0) void startFit({ auto: true })
+})
+
+export function scheduleFitAfterModelAdd(): void {
+  // Nothing fitted yet (first fit comes from the explicit 拟合 button) and
+  // Adjust-Fit owners the refit loop when it is on.
+  if (!lastResult.value || autoRefit.value) return
+  if (status.value === 'running') {
+    // A fit is in flight: run exactly one more after it settles.
+    // 正有拟合在跑：记 pending，等它结束后补一轮。
+    addFitWaiting = true
+    return
+  }
+  // Debounce: a burst of placements produces exactly ONE refit.
+  // 防抖：连续放峰只触发一次拟合。
+  if (addFitTimer !== null) clearTimeout(addFitTimer)
+  addFitTimer = setTimeout(() => {
+    addFitTimer = null
+    if (autoRefit.value || !lastResult.value) return
+    if (status.value === 'running') {
+      addFitWaiting = true
+      return
+    }
+    if (usePeaks().enabledPeaks.value.length > 0) void startFit({ auto: true })
+  }, 350)
 }
 
 export function useFit() {

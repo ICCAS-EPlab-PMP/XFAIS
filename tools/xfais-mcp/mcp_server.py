@@ -31,17 +31,18 @@ persistent link, one call per tool invocation.
 Outbound-request security (SSRF model):
   * http/https schemes only; redirects are refused (a 3xx can never hop the
     request somewhere else); link-local / reserved addresses are blocked.
-  * Loopback targets are always allowed — local desktop instances ARE the
-    intended destination and register themselves as 127.0.0.1.
-  * Every NON-loopback target must exactly match an operator-configured base
-    URL in the XFAIS_AGENT_TARGETS environment variable. The agent cannot
-    point this server at arbitrary internal hosts.
+  * Loopback targets ONLY. Local desktop instances register themselves as
+    127.0.0.1 and are the sole destination.
+  * v0.5.0 起服务器端（serve_web 部署）不支持 AI 及 AI 协同：远程/Web 部署
+    不是合法目标，XFAIS_AGENT_TARGETS 远程协同面已拆除——非环回地址一律拒绝。
+  * Server (serve_web) deployments do NOT support AI or AI collaboration since
+    v0.5.0: remote/web deployments are not valid targets and the
+    XFAIS_AGENT_TARGETS collaboration surface has been removed — every
+    non-loopback address is refused.
 
 Zero dependencies (Python ≥ 3.9 standard library only). Configure with env:
 
-  XFAIS_AGENT_TARGETS  comma-separated base URLs of remote/web deployments
-                       (local desktop instances are auto-discovered)
-  XFAIS_AGENT_TOKEN    shared token when the deployment set XFAIS_AGENT_TOKEN
+  XFAIS_AGENT_TOKEN    shared token when the desktop instance set XFAIS_AGENT_TOKEN
 
 Usage (stdio):  python mcp_server.py
 """
@@ -62,25 +63,21 @@ from pathlib import Path
 from typing import Any, Callable
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "xfais-mcp", "version": "0.3.7"}
+SERVER_INFO = {"name": "xfais-mcp", "version": "0.5.1"}
 REGISTRY_DIR = Path.home() / ".xfais" / "instances"
 HTTP_TIMEOUT_S = 70
 
 
 # ── Outbound target validation (SSRF model) ───────────────────────────────────
 
-def _configured_remote_bases() -> list[str]:
-    return [raw.strip().rstrip("/") for raw in os.environ.get("XFAIS_AGENT_TARGETS", "").split(",") if raw.strip()]
-
-
 def _validate_base(base: str) -> str:
-    """Allow loopback always; non-loopback only when operator-configured.
-
-    Refuses non-http(s) schemes, unresolved hosts, link-local/reserved
-    addresses, and any non-loopback host that is not an exact entry of
-    XFAIS_AGENT_TARGETS. Applied to EVERY outbound request, whichever side
-    supplied the URL (tool argument, registry file, or default instance).
-    """
+    """Loopback only. Refuses non-http(s) schemes, unresolved hosts, and
+    link-local/reserved addresses; ANY non-loopback host is refused — server
+    (serve_web) deployments do not support AI or AI collaboration (v0.5.0),
+    so there is no operator remote-target mechanism at all.
+    Applied to EVERY outbound request, whichever side supplied the URL
+    (tool argument, registry file, or default instance).
+    仅允许环回目标：服务器端部署不支持 AI / AI 协同，无远程白名单机制。"""
     base = base.rstrip("/")
     parsed = urllib.parse.urlparse(base)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -102,12 +99,10 @@ def _validate_base(base: str) -> str:
         if ip.is_link_local or ip.is_reserved:
             raise ValueError(f"instance host {hostname!r} resolves to a blocked address ({ip})")
     if all(ip.is_loopback for ip in addresses):
-        return base  # local X-FAIS instance — the bridge's intended target
-    if base in _configured_remote_bases():
-        return base  # operator-approved web deployment
+        return base  # local X-FAIS desktop instance — the bridge's intended target
     raise ValueError(
-        f"non-loopback instance {base!r} is not configured — add it to the "
-        "XFAIS_AGENT_TARGETS environment variable (operator action)"
+        f"non-loopback instance {base!r} refused — server (serve_web) deployments "
+        "do not support AI or AI collaboration; loopback desktop instances only"
     )
 
 
@@ -124,7 +119,7 @@ _OPENER = urllib.request.build_opener(_NoRedirects)
 # ── Instance discovery ────────────────────────────────────────────────────────
 
 def list_instances() -> list[dict[str, Any]]:
-    """Local registry files + operator-configured remote targets."""
+    """Local registry files only (server deployments support no AI)."""
     found: list[dict[str, Any]] = []
     try:
         entries = sorted(REGISTRY_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -137,17 +132,6 @@ def list_instances() -> list[dict[str, Any]]:
             continue
         if isinstance(info, dict) and info.get("url"):
             found.append(info)
-    for base in _configured_remote_bases():
-        found.append(
-            {
-                "url": base,
-                "mode": "remote",
-                "ai": None,
-                "route": "",
-                "label": "configured target",
-                "pid": None,
-            }
-        )
     return found
 
 
@@ -158,8 +142,8 @@ def default_url(explicit: str | None) -> tuple[str, dict[str, Any] | None]:
     instances = list_instances()
     if not instances:
         raise RuntimeError(
-            "no running X-FAIS found — open X-FAIS (AI build) first, or set "
-            "XFAIS_AGENT_TARGETS for a web deployment"
+            "no running X-FAIS desktop instance found — open the X-FAIS AI "
+            "build first (server deployments support no AI)"
         )
     first = instances[0]
     return _validate_base(str(first["url"])), first
@@ -306,7 +290,7 @@ def tool_list_instances(_args: dict[str, Any]) -> list[dict[str, Any]]:
             f"route={inst.get('route') or '?'}  v{inst.get('version') or '?'}  {label}"
         )
     if not lines:
-        lines.append("no running X-FAIS instances (open the app, or set XFAIS_AGENT_TARGETS)")
+        lines.append("no running X-FAIS desktop instances (open the X-FAIS AI build first)")
     return _text_result("\n".join(lines))
 
 
@@ -607,17 +591,52 @@ def tool_apply_options(args: dict[str, Any]) -> list[dict[str, Any]]:
     )
 
 
+def _display_line(info: dict[str, Any]) -> str:
+    """One readable line explaining how a task was run (foreground/background).
+
+    source: user (user chose in-app) · agent (explicit display=) ·
+    offline (no window) · timeout (dialog left unanswered) · not_presentable.
+    一行说明任务运行方式及原因，便于 agent 如实转述给用户。
+    """
+    mode = str(info.get("mode") or "")
+    source = str(info.get("source") or "")
+    reasons = {
+        "user": "用户在应用内选择了前台展示" if mode == "foreground" else "用户在应用内选择了后台处理",
+        "agent": "按调用方 display 参数指定",
+        "offline": "没有在线界面，自动后台处理",
+        "timeout": "提问超时未作答，自动后台处理",
+        "not_presentable": "该任务无可视化产物，直接后台处理",
+    }
+    return f"{mode} ({reasons.get(source, source or '自动')})"
+
+
 def tool_run_task(args: dict[str, Any]) -> list[dict[str, Any]]:
     base, _inst = default_url(args.get("url"))
     command = str(args.get("command", ""))
     if not re.match(r"^[a-z0-9_]{1,64}$", command):
         return _text_result("invalid command name")
+    params: dict[str, Any] = args.get("params") if isinstance(args.get("params"), dict) else {}
+    # Run mode (2026-11-04): the APP asks the user "前台展示 / 后台处理" when a
+    # UI is online and the task is presentable; no answer ⇒ background. An
+    # agent that already knows the user's preference can pass display=...
+    # to skip the question (and to force a mode when no UI is attached).
+    # 运行方式：界面在线且任务可展示时由应用提问「前台展示/后台处理」，未作答
+    # ⇒ 后台。agent 已知用户偏好可用 display=... 跳过提问。
+    display = args.get("display")
+    if isinstance(display, str) and display.strip().lower() in (
+        "auto",
+        "",
+    ):
+        display = None
+    if isinstance(display, str) and display.strip():
+        params = dict(params)
+        params["_agent_display"] = display.strip().lower()
     body: dict[str, Any] = {
         "command": command,
-        "params": args.get("params") if isinstance(args.get("params"), dict) else {},
+        "params": params,
         "timeout_s": int(args.get("timeout_s", 120)),
     }
-    result = _post(base, "/api/agent_task", body, timeout=body["timeout_s"] + 15)
+    result = _post(base, "/api/agent_task", body, timeout=body["timeout_s"] + 25)
     if result.get("code") == "need_user_input":
         # Complex-task gate: the app itself refuses to run until the user has
         # been asked and confirmed in-app. This is a HARD rule — render the
@@ -645,6 +664,9 @@ def tool_run_task(args: dict[str, Any]) -> list[dict[str, Any]]:
     data = result.get("data") or {}
     text = json.dumps(data, ensure_ascii=False)
     blocks = _text_result(f"task {command} ok — " + text[:4000])
+    display_info = result.get("display") or {}
+    if display_info:
+        blocks.append({"type": "text", "text": f"运行方式 display: {_display_line(display_info)}"})
     for png_b64 in (result.get("binaries") or [])[:1]:
         blocks.append({"type": "image", "data": png_b64, "mimeType": "image/png"})
     # Task replies end with a FRESH situation (state fetched after the task):
@@ -766,7 +788,10 @@ TOOL_BEHAVIOR_NOTE = (
     "a user-provided .poni passed as params.poni_path waives the geometry "
     "questions of calibration automatically (sample type & image import still "
     "need the user). Never retry, guess the missing facts, or switch commands "
-    "to bypass the gate."
+    "to bypass the gate. RUN MODE: when a window is online the app asks the USER "
+    "前台展示 vs 后台处理 for image/progress-producing tasks; unanswered ⇒ 后台. "
+    "Do not claim the user is watching unless run_task replied display.mode="
+    "foreground."
 )
 
 _URL_DESC = "Base URL of the X-FAIS instance (omit = newest local instance; non-loopback URLs must be operator-configured)"
@@ -895,14 +920,19 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "xfais_run_task",
-        "description": "Run a backend task by command name (e.g. integrate1d, calibration, curve_fitting, orientation_analysis) with its params dict — same handlers as the UI. Complex tasks (calibration set_center/refine/ring_standard, all transmission) are GATED: the reply carries code=need_user_input + questions + confirm_nonce — ask the user via xfais_confirm, then retry with params._agent_confirm=<nonce>. PONI FAST-PATH: when the USER provided a .poni, pass its absolute path as params.poni_path — calibration's geometry questions (detector/wavelength/distance/centre) are waived automatically (load it first via the ungated calibration action seed_from_poni). Confirm with the user first for long jobs. On success the reply ends with a FRESH SITUATION (state re-fetched after the task) so you can decide the next step immediately.",
+        "description": "Run a backend task by command name (e.g. integrate1d, calibration, curve_fitting, orientation_analysis) with its params dict — same handlers as the UI. COMPLEX tasks (calibration set_center/refine/ring_standard, all transmission) are GATED: the reply carries code=need_user_input + questions + confirm_nonce — ask the user via xfais_confirm, then retry with params._agent_confirm=<nonce>. PONI FAST-PATH: when the USER provided a .poni, pass its absolute path as params.poni_path — calibration's geometry questions (detector/wavelength/distance/centre) are waived automatically (load it first via the ungated calibration action seed_from_poni). RUN MODE (foreground/background): when a X-FAIS window is online and the task produces images/progress, the APP itself asks the user 前台展示 (live progress bar + processed images + result curve in the page) vs 后台处理 (silent, result only to you). No answer / no window ⇒ background automatically, so never assume the user is watching. Pass display=\"foreground\"|\"background\" only when the user already told you their preference (skips the question); the reply's `display` field says which mode was used and why — relay it honestly. Confirm with the user first for long jobs. On success the reply ends with a FRESH SITUATION (state re-fetched after the task) so you can decide the next step immediately.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": _URL_DESC},
                 "command": {"type": "string"},
                 "params": {"type": "object"},
-                "timeout_s": {"type": "integer", "description": "default 120"},
+                "display": {
+                    "type": "string",
+                    "enum": ["foreground", "background"],
+                    "description": "skip the in-app question: force 前台展示 (foreground) or 后台处理 (background). Omit ⇒ the app asks the user when a window is online",
+                },
+                "timeout_s": {"type": "integer", "description": "default 120 (the in-app run-mode question can consume up to ~20s of it)"},
             },
             "required": ["command"],
         },

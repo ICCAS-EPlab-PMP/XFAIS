@@ -110,6 +110,7 @@ import { useTransport } from '@/lib/transport'
 import type { AppMeta, PythonStatus } from '@/lib/transport'
 
 const { t, locale } = useI18n()
+const transport = useTransport()
 
 const currentLocale = computed(() => locale.value)
 
@@ -121,24 +122,26 @@ function toggleLocale(): void {
 
 // Jev test build gating: static env replacement makes this branch dead code in
 // the main build. / Jev 测试构建门控：主构建中经静态环境替换成为死代码。
+// v0.5.0 起服务器端（浏览器/web 模式）不支持 AI：AI 入口仅桌面版渲染，
+// web 访问的 AI 构建完全不出现助手与 agent 桥（后端同步拆除，见
+// service_launcher / agent_bridge）。
 // NOTE: the binding name must EXACTLY match the template tag <AiAssistant> —
 // Vue's setup-binding lookup is case-sensitive and does not camelize
 // `aiAssistant` to match `AiAssistant`.
 // 注意：绑定名必须与模板标签 <AiAssistant> 完全一致——Vue 的 setup 绑定查找
 // 区分大小写，不会把 `aiAssistant` 驼峰化去匹配 `AiAssistant`。
-const AiAssistant = import.meta.env.VITE_JEV_BUILD === '1'
+const AiAssistant = import.meta.env.VITE_JEV_BUILD === '1' && transport.isDesktop()
   ? defineAsyncComponent(() => import('@/components/ai/AssistantBar.vue'))
   : null
 // Agent-bridge host mounts the confirmation modal AND starts the persistent
 // agent WebSocket link (see its onMounted). Same dead-code gating applies.
 // Agent 桥宿主：挂载确认弹窗并启动常驻 agent WebSocket 链路（见其
-// onMounted）。死代码门控同上。
-const AgentBridgeHost = import.meta.env.VITE_JEV_BUILD === '1'
+// onMounted）。死代码门控同上；web 模式不挂载。
+const AgentBridgeHost = import.meta.env.VITE_JEV_BUILD === '1' && transport.isDesktop()
   ? defineAsyncComponent(() => import('@/components/ai/AgentBridgeHost.vue'))
   : null
 const route = useRoute()
 const router = useRouter()
-const transport = useTransport()
 const appMeta = ref<AppMeta | null>(null)
 const pythonStatus = ref<PythonStatus | null>(null)
 let removePythonListener: (() => void) | null = null

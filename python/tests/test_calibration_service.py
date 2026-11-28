@@ -252,6 +252,54 @@ def test_full_calibration_flow(synthetic_edf: str, tmp_path: Path):
     assert overlay_b["rings"] == rings, "unchanged geometry must reuse the cached 2θ map"
 
 
+def test_ring_overlay_segments_when_ring_exceeds_frame(synthetic_edf: str):
+    """A ring extending beyond the frame must come back as SEPARATE segments.
+    silx find_contours clips an oversized ring into several corner arcs; the
+    old flat concatenation made the canvas bridge the arcs with straight
+    lines (v0.3.5 fix). dist guess 300 mm scales the second ring to ~310 px
+    (> the 256 px half-frame) so it crosses all four edges.
+    超出画布的环必须按段返回。silx 会把超大环裁成若干角弧；旧扁平拼接让前端
+    把弧段间空隙画成横穿画布的直线（v0.3.5 修复）。距离初猜 300 mm 使第二环
+    半径约 310 px（> 256 px 半幅），四个边都裁到。
+    """
+    setup = _ok(_run({
+        "action": "setup",
+        "filePath": synthetic_edf,
+        "calibrantName": CALIBRANT_NAME,
+        "pixelSizeUm": PIXEL_UM,
+        "wavelengthA": WAVELENGTH_A,
+        "distGuessMm": 300.0,
+    }))
+    sid = setup["sessionId"]
+    # One dummy peak is enough to establish the first-guess geometry.
+    # 一个占位峰即可建立初猜几何（不 refine）。
+    _ok(_run({
+        "action": "update_peaks", "sessionId": sid,
+        "peaks": [{"y": 256.0, "x": 256.0}],
+    }))
+    overlay = _ok(_run({"action": "ring_overlay", "sessionId": sid}))
+    rings = overlay["rings"]
+    assert rings, "expected at least one overlay ring"
+    multi_segment_rings = 0
+    for ring in rings:
+        segments = ring["segments"]
+        assert isinstance(segments, list) and segments, ring
+        flat = [pt for seg in segments for pt in seg]
+        assert flat == ring["points"], "flat points must be the concatenation"
+        assert 0 < len(ring["points"]) <= 600
+        for seg in segments:
+            assert len(seg) >= 2
+            for row, col in seg:
+                assert 0.0 <= row < SHAPE[0]
+                assert 0.0 <= col < SHAPE[1]
+        if len(segments) > 1:
+            multi_segment_rings += 1
+    assert multi_segment_rings >= 1, (
+        f"off-frame rings must be split into several segments, got 1 segment "
+        f"everywhere: {[(r['ring'], len(r['segments'])) for r in rings]}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # PERFORMANCE: session Massif cache / 会话级 Massif 缓存
 # ---------------------------------------------------------------------------
@@ -834,6 +882,38 @@ def test_setup_rejects_unknown_calibrant(synthetic_edf: str):
     })
     assert result["status"] == "error"
     assert "NotACalibrant" in result["message"]
+
+
+def test_setup_rejects_calibrant_file_without_dspacings(synthetic_edf: str,
+                                                        tmp_path: Path):
+    """A calibrant FILE that exists but carries no d-spacing lines must fail
+    with OUR bilingual message, not pyFAI's raw exception. pyFAI ≥2026.9
+    raises its own English-only ``ValueError`` ("No valid reflections found
+    in calibrant file ...") at ``Calibrant(filename=...)`` construction time;
+    ``_resolve_calibrant`` must wrap it (older pyFAI constructs an empty
+    Calibrant, caught by the post-construction d-spacing check instead).
+    存在但无 d 间距的标样文件必须以我们自己的双语报错失败，而非 pyFAI 原始
+    异常。pyFAI ≥2026.9 在构造 ``Calibrant(filename=...)`` 时就抛纯英文
+    ValueError，_resolve_calibrant 须包一层换成双语报错（旧版 pyFAI 构造
+    出空标样，由构造后的 d 间距检查兜底）。"""
+    empty_calibrant = tmp_path / "no_dspacings.D"
+    empty_calibrant.write_text(
+        "# header comment but no d-spacing rows follow\n",
+        encoding="ascii",
+    )
+    result = _run({
+        "action": "setup",
+        "filePath": synthetic_edf,
+        "calibrantFile": str(empty_calibrant),
+        "pixelSizeUm": PIXEL_UM,
+        "wavelengthA": WAVELENGTH_A,
+        "distGuessMm": DIST_MM,
+    })
+    assert result["status"] == "error"
+    message = result["message"]
+    # Our bilingual phrasing, not pyFAI's raw text. / 我们的双语措辞，非 pyFAI 原文。
+    assert "no d-spacings" in message or "不含 d 间距" in message
+    assert "No valid reflections" not in message
 
 
 def test_refine_before_peaks_returns_error(synthetic_edf: str):
@@ -2177,3 +2257,39 @@ def test_fixed_center_session_refine_is_distance_only(synthetic_edf: str):
     geom = out["geometry"]
     assert geom["center_x_px"] == pytest.approx(_FIXED_CENTER[1], abs=1e-6)
     assert geom["center_y_px"] == pytest.approx(_FIXED_CENTER[0], abs=1e-6)
+
+
+def test_fixed_center_session_rejects_set_center(synthetic_edf: str):
+    """``set_center`` must be REFUSED on a fixed-centre session (2026-11-04):
+    a canvas click used to silently overwrite the direct-beam centroid, which
+    defeats the whole mode. The seeded centre must survive the rejected call.
+    / 固定中心会话必须拒绝 ``set_center``（2026-11-04）：画布点击此前会静默
+    覆盖直通光质心，等于抹掉整个模式的意义；被拒后种子中心必须原样保留。"""
+    sid = _ok(_run({
+        "action": "setup", "filePath": synthetic_edf,
+        "calibrantName": CALIBRANT_NAME, "pixelSizeUm": PIXEL_UM,
+        "wavelengthA": WAVELENGTH_A, "distGuessMm": DIST_MM,
+        "centerX": _FIXED_CENTER[1], "centerY": _FIXED_CENTER[0],
+        "fixedCenter": True,
+    }))["sessionId"]
+    refused = _run({
+        "action": "set_center", "sessionId": sid, "y": 12.0, "x": 34.0,
+    })
+    assert refused.get("status") == "error", refused
+    assert "fixed" in refused["message"].lower()
+    assert "固定" in refused["message"]
+    # The rejected click left the session untouched: ring_standard still
+    # reports the seeded centroid as the centre source.
+    # 被拒的点击没有改动会话：ring_standard 仍以种子质心为中心来源。
+    cy, cx = _FIXED_CENTER
+    pts = [
+        {"y": cy + 80.0 * math.sin(a), "x": cx + 80.0 * math.cos(a)}
+        for a in (0.5, 3.4)
+    ]
+    out = _ok(_run({
+        "action": "ring_standard", "sessionId": sid, "points": pts,
+        "value": 20.0, "unit": "tth_deg",
+    }))
+    assert out["centerSource"] == "com"
+    assert out["centerYPx"] == pytest.approx(cy, abs=1e-9)
+    assert out["centerXPx"] == pytest.approx(cx, abs=1e-9)

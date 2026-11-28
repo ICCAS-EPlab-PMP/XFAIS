@@ -69,6 +69,24 @@ export const NAV_CATALOG: NavEntry[] = [
   // Added in parallel (Settings work) — exists at runtime even if the route
   // registration lands in another commit. / 并行开发中的设置页。
   { routeName: 'settings', path: '/settings', zh: '设置', en: 'Settings' },
+  // v0.5.0: remote data sync + lossless compression (desktop-only features;
+  // the assistant's web mode never routes here — see server-AI removal).
+  // v0.5.0：远程数据同步 + 数据无损压缩（仅桌面版功能；web 模式不路由到
+  // 这两页——见服务器端 AI 拆除）。
+  {
+    routeName: 'remote-data',
+    path: '/workspace/remote-data',
+    zh: '远程数据同步',
+    en: 'Remote Data Sync',
+    aiId: 'remote-data-entry',
+  },
+  {
+    routeName: 'compress',
+    path: '/workspace/compress',
+    zh: '数据无损压缩',
+    en: 'Lossless Data Compression',
+    aiId: 'compress-page',
+  },
 ]
 
 /** Look up a catalog entry by route name. */

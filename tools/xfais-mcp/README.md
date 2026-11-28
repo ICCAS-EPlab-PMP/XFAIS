@@ -22,17 +22,16 @@ Agent 操作**不会关闭或重启实例**——命令走常驻链路，一次�
 ## 安全模型
 
 - 仅 http/https；**禁止重定向**；链路本地/保留地址一律阻断。
-- **回环地址（127.0.0.1 本机实例）始终允许**——这正是本地桥的目标。
-- 非回环目标（Web 部署）**必须由运维在环境变量里精确配置**，agent 无法把服务器指向任意内网地址。
-- 桌面版默认开启（仅绑回环）；Web 部署默认关闭，需 `XFAIS_AGENT_BRIDGE=1`。
-- 可选共享令牌：部署侧 `XFAIS_AGENT_TOKEN`，agent 侧同环境变量。
+- **回环地址（127.0.0.1 本机桌面实例）是唯一合法目标**。
+- **服务器端（serve_web 部署）自 v0.5.0 起不支持 AI 及 AI 协同**：非回环地址一律拒绝，任何环境变量都无法把本服务器指向 Web 部署（远程协同面已拆除）。
+- 桌面版默认开启（仅绑回环），可用 `XFAIS_AGENT_BRIDGE=0` 关闭。
+- 可选共享令牌：桌面实例 `XFAIS_AGENT_TOKEN`，agent 侧同环境变量。
 
 ## 环境变量
 
 | 变量 | 作用 |
 |---|---|
-| `XFAIS_AGENT_TARGETS` | 逗号分隔的远程/Web 部署 base URL（本地实例自动发现，无需配置） |
-| `XFAIS_AGENT_TOKEN` | 部署设置了令牌时填同一值 |
+| `XFAIS_AGENT_TOKEN` | 桌面实例设置了令牌时填同一值 |
 
 ## 分发与自主装配（推荐路径）
 
@@ -110,6 +109,14 @@ ring_standard 与**全部** `transmission` 任务由应用侧强制拦截——
 只剩标样与图像两项仍需确认；执行前先经未门禁的 `calibration seed_from_poni`
 把 PONI 载入会话。transmission 门禁不受 PONI 影响（PONI 回答不了光斑区域）。
 
+**运行方式（前台/后台，v0.3.5+）**：任务能出图/出进度且界面在线时，**应用自己
+会弹窗问用户**：「前台展示」（页面左下角浮窗实时显示进度条、处理后的图像、
+结果曲线预览）还是「后台处理」（静默运行，结果只回给 agent，等同 CLI）。
+**未作答（无界面/链路断开/超时）一律按后台处理**，agent 不要假设用户在看。
+只有用户已经明确表态时才用 `display="foreground"|"background"` 跳过提问；
+返回里的 `display: {mode, source}` 说明实际方式与原因（user/agent/offline/
+timeout/not_presentable），据此如实向用户转述。
+
 | 工具 | 说明 |
 |---|---|
 | `xfais_list_instances` | 列出本机运行中的 X-FAIS（pid/端口/页面/AI 标记），多开时先调它 |
@@ -122,7 +129,7 @@ ring_standard 与**全部** `transmission` 任务由应用侧强制拦截——
 | `xfais_confirm` | 应用内确认弹窗，阻塞到用户点确认/取消（关键操作必走；**门禁任务的必经之路**——带 `confirmNonce` 提问，确认后令牌激活）。末尾附态势行 |
 | `xfais_navigate` | 站内导航（如 `/workspace/calibration`），回复即新页面的工作区摘要 + 教程位置 |
 | `xfais_apply_options` | 预选模块选项（calibration 三模式 / orientation 方法等）；末尾态势行可核对是否生效 |
-| `xfais_run_task` | 运行后端任务（integrate1d / calibration / curve_fitting …）；**复杂任务被门禁拦截时返回 need_user_input + 问题清单 + confirm_nonce**；成功后自动补一次 state，末尾附新鲜态势 |
+| `xfais_run_task` | 运行后端任务（integrate1d / calibration / curve_fitting …）；**复杂任务被门禁拦截时返回 need_user_input + 问题清单 + confirm_nonce**；界面在线时应用会先问用户「前台展示/后台处理」（未作答 ⇒ 后台，返回 `display` 说明方式与原因，可用 `display` 参数跳过提问）；成功后自动补一次 state，末尾附新鲜态势 |
 | `xfais_run_cli` | 本机直接跑 X-FAIS 捆绑的 pyFAI 风格 CLI（解释器与脚本路径来自实例注册表）：`info / poni / average / integrate / bgsubtract / transmission / lamellar / orientation / version`，`args` 为原始 CLI 参数数组（通配符由 CLI 自行展开），适合批量计算、不经 UI |
 
 ## 典型用法（agent 侧提示词示例）

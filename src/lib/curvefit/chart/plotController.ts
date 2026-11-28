@@ -9,21 +9,29 @@
  *  - Large data (> maxSamples visible) uses min-max bucket LOD that keeps
  *    both extremes per pixel bucket, so narrow peaks stay sharp.
  *  - uPlot series bodies are plain TypedArrays outside Vue reactivity.
+ *  - Anchor drags write the peak's RAW parameter object: a drag frame must
+ *    not re-render the Vue panels (the old reactive writes re-ran the peak
+ *    list's FWHM estimates for EVERY peak on EVERY frame — the more peaks
+ *    were placed, the stronger the lag). Panels refresh once on release.
+ *  - 锚点拖动只写峰的原始（非响应式）参数对象：拖动帧绝不触发 Vue 面板重渲染
+ *    （旧实现每帧都让峰列表对所有峰重算 FWHM——峰越多越卡）；松手后刷新一次。
  */
+import { toRaw } from 'vue'
 import uPlot from 'uplot'
-import type { PeakSpec } from '@/lib/pwcore/shared/types'
+import type { ParamValues, PeakSpec } from '@/lib/pwcore/shared/types'
 import { BASELINE_FN_MAP, PEAK_FN_MAP } from '@/lib/pwcore/shared/registry'
 import { indexAtX, useSpectrum } from '../stores/spectrum'
 import {
   bumpEdit,
-  createPeak,
+  effectivePlaceFwhm,
+  placePeakWithFwhm,
   reinsertPeak,
   removePeak,
   selectPeak,
   setPeakEnabled,
   usePeaks,
 } from '../stores/peaks'
-import { useFit, stopFit } from '../stores/fit'
+import { useFit, scheduleFitAfterModelAdd, stopFit } from '../stores/fit'
 import { useUi } from '../stores/ui'
 import { useBaselineWork } from '../stores/baseline-work'
 import { pushCommand } from '../stores/undo'
@@ -32,11 +40,11 @@ import {
   evalPeak,
   evalBaseline,
   measurePeakGeometry,
-  solveAnchorDrag,
   type PeakGeometry,
 } from '../core-bridge/engine'
+import { isAreaParamPeakFn, solveAnchorDragFast } from '../core-bridge/anchorSolve'
 import { readChartPalette, type ChartPalette } from '../utils/palette'
-import { guardContextFrom, minMeaningfulWidth, widthKeysOfSpec } from '../utils/paramGuard'
+import { FWHM_FLOOR_SIGMAS, guardContextFrom, minMeaningfulWidth, type GuardContext, widthKeysOfSpec } from '../utils/paramGuard'
 import {
   buildViewTable,
   sampleCurve,
@@ -45,10 +53,13 @@ import {
 import { fmtTick } from '../utils/format'
 
 const MAX_SAMPLES = 3200
-// Grab radius in CSS px. Generous on purpose: the visible marks are small, and
-// missing one used to fall through to box-zoom, which feels like "drag failed".
-const ANCHOR_R = 14
-const ANCHOR_R_SMALL = 12
+// Grab radius in CSS px, sized to the DRAWN marks (main dot r≈5.5–7, handles
+// 4.4–7) plus a small margin. The old 14 px radius reached far past the visible
+// anchor and stole blank-area clicks on the placement step.
+// 抓取半径按可见标记尺寸（主锚 r≈5.5–7、手柄 4.4–7）加小余量：原来的 14 px
+// 伸到标记之外，在放峰步抢走了空白点击（用户以为“放峰没成功”）。
+const ANCHOR_R = 10
+const ANCHOR_R_SMALL = 9
 const POINT_R = 5
 /** Baseline point-selection hit radius (generous, original manual allows ±7 px). */
 const BASELINE_POINT_R = 7
@@ -87,6 +98,8 @@ interface PendingState {
 
 interface DragState {
   peakId: string
+  /** The peak's NON-reactive object — drag frames write here (see header). */
+  raw: PeakSpec
   kind: AnchorKind
   startP: Record<string, number>
   startGeom: PeakGeometry
@@ -94,6 +107,18 @@ interface DragState {
   sy: number
   /** Smallest data-resolvable width at drag start (see paramGuard.ts). */
   minWidth: number
+  /** Largest width over the drag start value — the data span. */
+  maxWidth: number
+  /** Data-derived guards; null only for unusable data. */
+  ctx: GuardContext | null
+}
+
+/** Plot-area scale box in data units. */
+interface PlotRange {
+  xMin: number
+  xMax: number
+  yMin: number
+  yMax: number
 }
 
 function withAlpha(hex: string, a: number): string {
@@ -132,10 +157,23 @@ export class PlotController {
   private view: ViewTable | null = null
   /** Length of the last pushed view table (uPlot i0/i1 invalidation guard). */
   private lastViewLen = 0
+  /** Inputs the cached view table / baseline / components were built from. */
+  private viewStamp: { data: number; mask: number; lo: number | null; hi: number | null } | null = null
   private dataYV: Float64Array | null = null
+  /** The displayed data column (null = excluded raw point). */
+  private dataCol: (number | null)[] | null = null
   private baseV: Float64Array | null = null
+  /** Model envelope = engine baseline + enabled components, before any preview shift. */
+  private sumV: Float64Array | null = null
+  /** Baseline removed by the subtract preview (null when the preview is off). */
+  private previewV: Float64Array | null = null
   private fitV: Float64Array | null = null
   private residV: Float64Array | null = null
+  /** Live smoothing preview over the RAW index (null = no preview series). */
+  private smoothPreview: Float64Array | null = null
+  private smoothCol: Float64Array | null = null
+  /** True while the current uPlot was built WITH the smoothing-preview series. */
+  private smoothSeriesOn = false
   private compCurves = new Map<string, Float64Array>()
   /** aligned slot indices per peak id (series index in uPlot data) */
   private compSlots = new Map<string, number>()
@@ -149,7 +187,16 @@ export class PlotController {
   private zoomRect: { x0: number; y0: number; x1: number; y1: number } | null = null
   /** Present while a baseline/data point-band drag is in progress. */
   private band: BandState | null = null
-  private rafId = 0
+  /**
+   * Three independent frame requests. The drag apply and the overlay draw
+   * used to share ONE id, so whichever was scheduled first cancelled the
+   * other for that frame — an overlay frame requested ahead of a drag frame
+   * silently dropped that drag update (one more source of trailing anchors).
+   * 三个独立的 rAF：拖动应用与叠加层重绘原先共用一个 id，先到者会让另一个在
+   * 该帧被跳过——叠加层先入队时那一帧的拖动更新就被吞掉（锚点拖尾的又一来源）。
+   */
+  private dragRaf = 0
+  private overlayRaf = 0
   private viewRafId = 0
 
   constructor(mainEl: HTMLElement, residEl: HTMLElement, legendEl: HTMLElement | null = null) {
@@ -174,13 +221,15 @@ export class PlotController {
     this.ro?.disconnect()
     this.ro = null
     this.destroyPlots()
-    if (this.rafId) cancelAnimationFrame(this.rafId)
+    if (this.dragRaf) cancelAnimationFrame(this.dragRaf)
+    if (this.overlayRaf) cancelAnimationFrame(this.overlayRaf)
     if (this.viewRafId) cancelAnimationFrame(this.viewRafId)
+    this.dragRaf = this.overlayRaf = this.viewRafId = 0
   }
 
   retheme(): void {
     this.pal = readChartPalette()
-    this.rebuild()
+    this.rebuild(true)
   }
 
   private destroyPlots(): void {
@@ -195,8 +244,16 @@ export class PlotController {
     this.residEl.innerHTML = ''
   }
 
-  /** Full recreation: data / peak structure / theme changed. */
-  rebuild(): void {
+  /**
+   * Full recreation: data / peak structure / theme changed.
+   *
+   * @param preserveRange keep the user's zoom. Placing a peak used to reset
+   * the view to the full data range, so every click in a zoomed-in region
+   * threw the chart back out (and the new anchor appeared somewhere else on
+   * screen than where it was placed). Only a new data table resets.
+   */
+  rebuild(preserveRange = true): void {
+    const keep = preserveRange ? this.currentPlotRange() : null
     this.destroyPlots()
     // Re-read the palette so series/axis colors follow the active theme
     // (the theme watcher routes here on `theme.mode` changes).
@@ -204,12 +261,45 @@ export class PlotController {
     const sp = useSpectrum()
     const xv = sp.x.value
     const yv = sp.y.value
+    this.compCurves.clear()
+    this.viewStamp = null
+    this.sumV = null
+    this.dataCol = null
     if (!xv || !yv || xv.length === 0) return
 
-    this.compCurves.clear()
     this.createMain()
     this.createResid()
-    this.refreshChart(true)
+    if (keep) this.refreshChart(false, undefined, keep)
+    else this.refreshChart(true)
+  }
+
+  /** Current plot-area scale box, or null before the first layout. */
+  private currentPlotRange(): PlotRange | null {
+    const u = this.u1
+    if (!u) return null
+    const sx = u.scales.x
+    const sy = u.scales.y
+    if (
+      typeof sx.min !== 'number' || typeof sx.max !== 'number' ||
+      typeof sy.min !== 'number' || typeof sy.max !== 'number'
+    ) {
+      return null
+    }
+    if (![sx.min, sx.max, sy.min, sy.max].every(Number.isFinite)) return null
+    if (!(sx.max > sx.min) || !(sy.max > sy.min)) return null
+    return { xMin: sx.min, xMax: sx.max, yMin: sy.min, yMax: sy.max }
+  }
+
+  /**
+   * Show / hide / update the live smoothing preview (raw-index aligned).
+   * Turning it on or off changes the series count → rebuild with the view
+   * range kept, so the user can judge the effect while zoomed in.
+   */
+  setSmoothPreview(arr: Float64Array | null): void {
+    const had = this.smoothPreview !== null
+    this.smoothPreview = arr && arr.length > 0 ? arr : null
+    if (had !== (this.smoothPreview !== null)) this.rebuild(true)
+    else this.refreshChart(false)
   }
 
   private onResize(): void {
@@ -224,8 +314,27 @@ export class PlotController {
     const h = this.mainEl.clientHeight
     const w2 = this.residEl.clientWidth
     const h2 = this.residEl.clientHeight
+    // uPlot defers its own DOM resize to a microtask (commit()), so detect the
+    // change HERE from the host size vs the plot's current size — the popover's
+    // fixed screen position is dead once the geometry moved.
+    // uPlot 把自身 DOM 尺寸变化推迟到微任务，这里直接比较宿主尺寸与图尺寸来
+    // 判断「真的变了」；几何一变，「峰调整」浮层的固定屏幕坐标即失效——关闭。
+    const grew =
+      (this.u1 !== null && w > 40 && h > 40 && (this.u1.width !== w || this.u1.height !== h)) ||
+      (this.u2 !== null && w2 > 40 && h2 > 20 && (this.u2.width !== w2 || this.u2.height !== h2))
     if (this.u1 && w > 40 && h > 40) this.u1.setSize({ width: w, height: h })
     if (this.u2 && w2 > 40 && h2 > 20) this.u2.setSize({ width: w2, height: h2 })
+    if (grew) useUi().popover.value = null
+    // setSize repaints the curves but only RESIZES the overlay canvas (the
+    // uPlot draw hook clears it): re-plot the anchors for the new geometry
+    // right away instead of leaving them blank / at the old positions until
+    // the pointer moves. (calcSize already updated u.bbox synchronously, and
+    // the deferred draw hook re-syncs the overlay when its DOM catches up.)
+    // setSize 只重绘曲线并重设叠加层画布尺寸（draw 钩子会清空它）：立即按新
+    // 几何重画锚点（calcSize 已同步更新 bbox；叠加层 DOM 追上后由 draw 钩子
+    // 兜底再画一次），而不是等指针移动才恢复。
+    this.syncOverlaySize()
+    this.drawOverlay()
   }
 
   /** Create either plot if its host has real layout; true when one was created. */
@@ -289,6 +398,8 @@ export class PlotController {
   }
 
   private yRange = (_u: uPlot, dMin: number, dMax: number): uPlot.Range.MinMax => {
+    // Only a fallback: every y (re)range goes through autoYRange(), which is
+    // driven by the DATA column (see there for why).
     if (!Number.isFinite(dMin) || !Number.isFinite(dMax)) return [0, 1]
     if (dMin === dMax) {
       const pad = Math.abs(dMax) * 0.1 || 1
@@ -296,6 +407,43 @@ export class PlotController {
     }
     const pad = (dMax - dMin) * 0.07
     return [dMin - pad, dMax + pad]
+  }
+
+  /**
+   * y range for a view reset / new data: the DISPLAYED data column, padded —
+   * the model (fit line, components, baseline) never takes part.
+   *
+   * WHY (2026-11-25 user report): uPlot's auto range covered every series,
+   * so one runaway component from a failed fit (an amplitude of 1e6, say)
+   * stretched the axis until the data was a flat line — and no reset could
+   * recover it. The data is what the user measures; a model that leaves the
+   * frame is the signal that something is wrong, not something to zoom out
+   * for. Being data-only also makes 「复位视窗」 deterministic: the same
+   * data always yields the same view, however many peaks are on screen.
+   * 视窗复位/新数据的 y 量程：只由显示的数据列决定。此前 uPlot 自动量程覆盖
+   * 全部序列——一次失败拟合留下的离谱分量就能把 y 轴拉到数据成一条直线，且
+   * 任何复位都救不回来。数据才是用户要测的东西；模型跑出画面本身就是“有问题”
+   * 的信号。只看数据还让「复位视窗」可预期：同一份数据无论放多少峰都复位到
+   * 同一视图。
+   */
+  private autoYRange(): { min: number; max: number } {
+    const col = this.dataCol
+    if (!col) return { min: 0, max: 1 }
+    let lo = Number.POSITIVE_INFINITY
+    let hi = Number.NEGATIVE_INFINITY
+    for (let k = 0; k < col.length; k++) {
+      const v = col[k]
+      if (v === null || !Number.isFinite(v)) continue
+      if (v < lo) lo = v
+      if (v > hi) hi = v
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return { min: 0, max: 1 }
+    if (lo === hi) {
+      const pad = Math.abs(hi) * 0.1 || 1
+      return { min: lo - pad, max: hi + pad }
+    }
+    const pad = (hi - lo) * 0.07
+    return { min: lo - pad, max: hi + pad }
   }
 
   private createMain(): void {
@@ -306,12 +454,14 @@ export class PlotController {
     const h = this.mainEl.clientHeight
     if (w < 40 || h < 40) return
 
-    // slot order: 0=x  1=data  2=baseline  3..=comps  last=fit.
+    // slot order: 0=x  1=data  [2=smooth preview]  baseline  comps…  fit.
     // The fit/composite series is LAST so uPlot draws it on top of every
     // peak component (issue: fit must stay readable over the comps).
     this.compSlots.clear()
+    const hasSmooth = this.smoothPreview !== null
+    this.smoothSeriesOn = hasSmooth
     const peaks = pk.list.value
-    peaks.forEach((p, i) => this.compSlots.set(p.id, 3 + i))
+    peaks.forEach((p, i) => this.compSlots.set(p.id, (hasSmooth ? 4 : 3) + i))
 
     const compSeries = (p: PeakSpec, i: number): uPlot.Series => {
       const color = p.color ?? this.pal.accent
@@ -361,6 +511,16 @@ export class PlotController {
           spanGaps: false,
           points: { show: showPoints, size: 3, stroke: this.pal.data, fill: this.pal.data },
         },
+        // Live smoothing preview — present only while the data-step smoothing
+        // section is previewing (setSmoothPreview rebuilds on the toggle).
+        ...(hasSmooth
+          ? [{
+              label: '平滑预览',
+              stroke: this.pal.smooth,
+              width: 2,
+              spanGaps: false,
+            } as uPlot.Series]
+          : []),
         {
           label: '基线',
           stroke: this.pal.base,
@@ -379,7 +539,13 @@ export class PlotController {
           if (u === this.u1 && key === 'x') this.scheduleViewRefresh()
         }],
         draw: [(u) => {
-          if (u === this.u1) this.syncOverlaySize()
+          // uPlot defers the real repaint (and this hook) to a MICROTASK, so
+          // after a resize the anchor overlay drawn earlier sat on the OLD
+          // geometry and the size change here then cleared it. Redraw the
+          // anchors the moment the deferred draw settles the new canvas size.
+          // uPlot 把真正的重绘（含本钩子）推迟到微任务：resize 后先画的锚点
+          // 用的还是旧几何、随后这里的尺寸变更又把它清空——尺寸一变立刻重画。
+          if (u === this.u1 && this.syncOverlaySize()) this.drawOverlay()
         }],
       },
     }
@@ -439,20 +605,23 @@ export class PlotController {
     this.u2 = new uPlot(opts, undefined, this.residEl)
   }
 
-  private syncOverlaySize(): void {
+  /** Sync the overlay canvas backing size; true when it CHANGED (content cleared). */
+  private syncOverlaySize(): boolean {
     const ov = this.overlay
     const u = this.u1
-    if (!ov || !u) return
+    if (!ov || !u) return false
     const dpr = uPlot.pxRatio
     const w = u.over.clientWidth
     const h = u.over.clientHeight
-    if (w < 1 || h < 1) return
+    if (w < 1 || h < 1) return false
     const bw = Math.round(w * dpr)
     const bh = Math.round(h * dpr)
     if (ov.width !== bw || ov.height !== bh) {
       ov.width = bw
       ov.height = bh
+      return true
     }
+    return false
   }
 
   // ------------------------------------------------------------------
@@ -477,10 +646,13 @@ export class PlotController {
 
   /**
    * Recompute view table + all curves and push into uPlot.
-   * @param fullRange true → ignore current zoom (view reset)
-   * @param onlyPeakId drag fast-path: re-evaluate a single component
+   * @param fullRange true → view reset to the whole data range
+   * @param rangeOverride build for this (already current) scale box instead
+   * @param onlyPeakId drag fast-path: ONLY this component changed since the
+   *   last full pass — reuse the view table, baseline and the other
+   *   components, update the envelope incrementally
    */
-  refreshChart(fullRange = false, onlyPeakId?: string): void {
+  refreshChart(fullRange = false, onlyPeakId?: string, rangeOverride?: PlotRange | null): void {
     this.ensurePlots()
     const u1 = this.u1
     const sp = useSpectrum()
@@ -488,96 +660,185 @@ export class PlotController {
     const ui = useUi()
     const xv = sp.x.value
     const yv = sp.y.value
-    if (!u1) return
-    if (!xv || !yv) return
+    if (!u1 || !xv || !yv) return
 
-    const range = fullRange ? { min: null, max: null } : this.currentXRange()
-    this.view = buildViewTable(xv, yv, range.min, range.max, MAX_SAMPLES)
+    const cur = rangeOverride ? null : fullRange ? { min: null, max: null } : this.currentXRange()
+    const lo = rangeOverride ? rangeOverride.xMin : (cur?.min ?? null)
+    const hi = rangeOverride ? rangeOverride.xMax : (cur?.max ?? null)
+
+    // ---- drag fast path ---------------------------------------------------
+    // Valid only when nothing but the dragged component changed since the
+    // last full pass: same data table, same mask, same x range.
+    if (!fullRange && !rangeOverride && onlyPeakId !== undefined) {
+      const st = this.viewStamp
+      if (
+        st && this.view && this.sumV !== null && this.dataCol !== null &&
+        st.data === sp.dataVersion.value && st.mask === sp.maskVersion.value &&
+        st.lo === lo && st.hi === hi &&
+        this.recomputeComponent(onlyPeakId)
+      ) {
+        this.pushData('keep', undefined, true)
+        return
+      }
+    }
+
+    this.view = buildViewTable(xv, yv, lo, hi, MAX_SAMPLES)
     const view = this.view
     const n = view.xs.length
+    this.viewStamp = { data: sp.dataVersion.value, mask: sp.maskVersion.value, lo, hi }
 
-    // baseline (live params → always current, incl. preview edits)
+    // TWO baseline roles (2026-11-14 fix): modelBase = the baseline the ENGINE
+    // fits (parametric joint baseline) — the blue 拟合 envelope must use exactly
+    // this one; baseV = the 基线 series / subtract preview, where an uncommitted
+    // 自动扫描 curve is shown as PREVIEW only (preprocessing, never fitted).
+    // Mixing them double-counted the background the peaks had already absorbed:
+    // the blue line sat a whole baseline above the black data.
+    // 基线的两种角色（2026-11-14 修复）：modelBase = 引擎真正拟合的参数化基线，
+    // 蓝色「拟合」包络只能用它；baseV = 「基线」序列与扣除预览，未扣除的自动扫描
+    // 基线仅在此预览（属预处理，绝不进引擎）。二者混用会把峰已吸收的背景再加
+    // 一次——蓝线整段高出黑线一个基线。
     const bl = pk.baseline
+    const hasBase = bl.enabled && bl.fn !== 'none' && BASELINE_FN_MAP.has(bl.fn)
+    const modelBase = hasBase ? evalBaseline(bl.fn, bl.p, view.xs) : null
     const scan = pk.scanBase.value
-    if (scan && scan.length === yv.length) {
-      // 自动扫描 preview: sample the full-range vector into the current view
-      this.baseV = sampleCurve(scan, view)
-    } else {
-      const hasBase = bl.enabled && bl.fn !== 'none' && BASELINE_FN_MAP.has(bl.fn)
-      this.baseV = hasBase ? evalBaseline(bl.fn, bl.p, view.xs) : null
-    }
+    const scanV = scan && scan.length === yv.length ? sampleCurve(scan, view) : null
+    this.baseV = scanV ?? modelBase
+    this.previewV = ui.subtractPreview.value ? this.baseV : null
 
     // data series (optionally baseline-subtracted preview)
     const dataY = Float64Array.from(view.ys)
-    if (ui.subtractPreview.value && this.baseV) {
-      for (let i = 0; i < n; i++) dataY[i] = view.ys[i] - this.baseV[i]
+    if (this.previewV) {
+      for (let i = 0; i < n; i++) dataY[i] = view.ys[i] - this.previewV[i]
     }
     this.dataYV = dataY
+    // The DATA column is nullable: excluded raw points become `null`, so the
+    // curve shows real gaps on every step (the values stay in view.ys /
+    // dataYV for residuals, fit input and exports).
+    // 数据列可为 null：被排除的原始点在曲线上一律断开（数值本身仍保留在
+    // view.ys / dataYV 中，供残差、拟合输入与导出使用）。
+    const mask = sp.mask.value
+    const col: (number | null)[] = new Array(n)
+    for (let k = 0; k < n; k++) {
+      const ri = view.rawIdx[k]
+      col[k] = mask && ri >= 0 && ri < mask.length && mask[ri] === 0 ? null : dataY[k]
+    }
+    this.dataCol = col
+
+    // smoothing preview over the view
+    const spv = this.smoothPreview
+    this.smoothCol = spv && spv.length === yv.length ? sampleCurve(spv, view) : null
 
     // component curves (view-space evaluation, buffer-reused)
     for (const p of pk.list.value) {
-      if (onlyPeakId && p.id !== onlyPeakId) continue
       const prev = this.compCurves.get(p.id)
       const buf = prev && prev.length === n ? prev : new Float64Array(n)
       evalPeak(p.fn, p.p, view.xs, buf)
       this.compCurves.set(p.id, buf)
     }
 
-    // Model envelope (the "拟合" line): ALWAYS the live composite of the
-    // CURRENT parameters — enabled component curves + baseline. It follows
-    // anchor drags and streamed iterations in real time (the reference application Y2 behavior);
-    // the engine's own yFit/residual arrays remain authoritative for the
-    // report and exports.
-    const bv = this.baseV
-    let any = bv !== null
-    const sum = bv ? Float64Array.from(bv) : new Float64Array(n)
+    // Model envelope (the “拟合” line): ALWAYS the live composite of the
+    // CURRENT parameters — enabled component curves + the ENGINE's baseline
+    // (modelBase, never the scan preview). It follows anchor drags and streamed
+    // iterations in real time (the reference application Y2 behavior); the
+    // engine's own yFit/residual arrays remain authoritative for the report
+    // and exports.
+    // 模型包络（「拟合」线）= 实时峰分量 + 引擎基线（modelBase，绝不用扫描预览）。
+    this.sumV = new Float64Array(n)
+    let any = modelBase !== null
+    if (modelBase) this.sumV.set(modelBase)
     for (const p of pk.list.value) {
       if (!p.enabled) continue
       const c = this.compCurves.get(p.id)
       if (!c) continue
       any = true
-      for (let i = 0; i < n; i++) sum[i] += c[i]
+      for (let i = 0; i < n; i++) this.sumV[i] += c[i]
     }
-    this.fitV = any ? sum : null
+    if (!any) this.sumV = null
+    this.deriveEnvelope()
 
-    // Residual: live y − model envelope over the current view.
-    if (this.fitV) {
-      const r = new Float64Array(n)
-      for (let i = 0; i < n; i++) r[i] = view.ys[i] - sum[i]
-      this.residV = r
-    } else {
-      this.residV = null
-    }
-
-    this.pushData(fullRange)
+    if (fullRange || rangeOverride) this.pushData(rangeOverride ? 'explicit' : 'auto', rangeOverride ?? undefined)
+    else this.pushData('keep')
   }
 
-  private pushData(resetScales: boolean): void {
+  /**
+   * Drag fast path: re-evaluate ONE component and fold the difference into
+   * the cached envelope / fit / residual (O(n) instead of a full pass).
+   * False when the cache cannot serve the request (caller falls back).
+   */
+  private recomputeComponent(peakId: string): boolean {
+    const view = this.view
+    const sum = this.sumV
+    const peak = usePeaks().list.value.find((q) => q.id === peakId)
+    const old = this.compCurves.get(peakId)
+    if (!view || !sum || !peak || !old || old.length !== view.xs.length) return false
+    const n = view.xs.length
+    const buf = new Float64Array(n)
+    evalPeak(peak.fn, peak.p, view.xs, buf)
+    if (peak.enabled) {
+      for (let i = 0; i < n; i++) sum[i] += buf[i] - old[i]
+    }
+    this.compCurves.set(peakId, buf)
+    this.deriveEnvelope()
+    return true
+  }
+
+  /** fit / residual from the cached envelope (`sumV`), honouring the preview shift. */
+  private deriveEnvelope(): void {
+    const view = this.view
+    const sum = this.sumV
+    if (!view || !sum) {
+      this.fitV = null
+      this.residV = null
+      return
+    }
+    const n = view.xs.length
+    // Residual: RAW y − model envelope (the preview shift below must never
+    // leak into it).
+    // 残差 = 原始 y − 模型包络（下面的预览平移不得混入）。
+    const r = new Float64Array(n)
+    for (let i = 0; i < n; i++) r[i] = view.ys[i] - sum[i]
+    this.residV = r
+    // Subtract preview: shift data AND envelope by the SAME baseline, so the
+    // two curves stay directly comparable (blue − black is the model error
+    // either way) and the components line up with the subtracted data. The
+    // fit itself always uses the raw data. / 扣除预览：数据与包络同减一条基线，
+    // 二者仍可直接比较（蓝−黑恒为模型误差），分量也与扣除后的数据对齐；拟合本身
+    // 始终用原始数据。
+    const pv = this.previewV
+    if (pv && pv.length === n) {
+      const f = new Float64Array(n)
+      for (let i = 0; i < n; i++) f[i] = sum[i] - pv[i]
+      this.fitV = f
+    } else {
+      this.fitV = sum
+    }
+  }
+
+  /**
+   * Push the aligned columns into both plots.
+   * @param mode `auto` — view reset: x over the data, y from autoYRange();
+   *   `explicit` — the given scale box; `keep` — leave the scales alone.
+   * @param dragging true to keep the residual plot's y axis fixed during an
+   *   anchor drag (re-ranging it every frame made the axis jitter).
+   */
+  private pushData(mode: 'auto' | 'explicit' | 'keep', range?: PlotRange, dragging = false): void {
     const u1 = this.u1
     const u2 = this.u2
     const view = this.view
     if (!u1 || !view || !this.dataYV) return
     const pk = usePeaks()
-    const sp = useSpectrum()
 
     const empty = new Float64Array(0)
-    // Column order mirrors series order: x, data, baseline, comps..., fit.
-    // The DATA column is nullable: excluded raw points become `null`, so the
-    // curve shows real gaps on every step (the values stay in view.ys /
-    // dataYV for residuals, fit input and exports).
-    // 数据列可为 null：被排除的原始点在曲线上一律断开（数值本身仍保留在
-    // view.ys / dataYV 中，供残差、拟合输入与导出使用）。
-    const dataCol: (number | null)[] = new Array(view.xs.length)
-    const mask = sp.mask.value
-    for (let k = 0; k < dataCol.length; k++) {
-      const ri = view.rawIdx[k]
-      dataCol[k] = mask && ri >= 0 && ri < mask.length && mask[ri] === 0 ? null : this.dataYV[k]
-    }
-    const aligned: Array<Float64Array | (number | null)[]> = [
-      view.xs,
-      dataCol,
-      this.baseV ?? empty,
-    ]
+    // Column order mirrors series order: x, data, [smooth preview], baseline,
+    // comps..., fit. The BASELINE column is the displayed baseline: the
+    // engine's parametric baseline, or the uncommitted 自动扫描 curve while it
+    // is being previewed (that one is preprocessing and is NOT part of the fit
+    // column).
+    // 基线列 = 图上显示的基线：引擎的参数化基线，或未扣除时的自动扫描预览曲线
+    // （后者属预处理，不参与「拟合」列）。
+    const aligned: Array<Float64Array | (number | null)[]> = [view.xs, this.dataCol ?? []]
+    if (this.smoothSeriesOn) aligned.push(this.smoothCol ?? empty)
+    aligned.push(this.baseV ?? empty)
     for (const p of pk.list.value) aligned.push(this.compCurves.get(p.id) ?? empty)
     aligned.push(this.fitV ?? empty)
     // guard against any series/columns desync (peak added between rebuilds):
@@ -587,13 +848,21 @@ export class PlotController {
     // uPlot's AlignedData is a tuple of (x, ...y) columns; our array is built
     // dynamically, so the cast is the only way to feed the mixed typed/nullable
     // columns it accepts at runtime.
-    u1.setData(aligned as unknown as uPlot.AlignedData, resetScales);
-    if (!resetScales) {
+    u1.setData(aligned as unknown as uPlot.AlignedData, false)
+    if (mode === 'auto' || mode === 'explicit') {
+      // NEVER uPlot's own auto range for y: it would span every series,
+      // runaway fit components included (see autoYRange).
+      const x0 = view.xs[0]
+      const x1 = view.xs[viewLen - 1]
+      const y = this.autoYRange()
+      u1.setScale('x', mode === 'explicit' && range ? { min: range.xMin, max: range.xMax } : { min: x0, max: x1 })
+      u1.setScale('y', mode === 'explicit' && range ? { min: range.yMin, max: range.yMax } : y)
+    } else {
       // uPlot's setData(data, false) does NOT repaint and does NOT recompute
       // its visible index window (i0/i1) — that only happens when a scale is
       // committed. After an x-zoom the new view table is shorter than the old
-      // window; drawSeries clamps the stale window to the new array end, so
-      // the curve truncates (wheel) or disappears entirely (a narrow 放大镜
+      // window; drawSeries clamps the stale window to the new array end, so the
+      // curve truncates (wheel) or disappears entirely (a narrow 放大镜
       // band). Re-assert the UNCHANGED x range: an identical range fires no
       // setScale hook (no refresh loop), but setScales() recomputes i0/i1
       // against the new table before drawing. Only needed when the table
@@ -619,16 +888,21 @@ export class PlotController {
     if (u2) {
       const d2: uPlot.AlignedData = this.residV ? [view.xs, this.residV] : [view.xs, []]
       u2.setData(d2, false)
-      // setData(resetScales=false) keeps the previous (possibly empty-data)
-      // y-range — the residual must always be re-ranged to its own data or it
-      // collapses onto the axis and looks "empty" after a fit.
-      this.syncResidScales()
+      // setData(…, false) never repaints, and an identical y range fires no
+      // scale commit — so the residual is always repainted explicitly, after
+      // re-ranging it to its own data (otherwise it collapses onto the axis
+      // and looks “empty” after a fit). Drag frames keep the current y range.
+      this.syncResidScales(!(dragging && mode === 'keep'))
+      u2.redraw(false)
     }
     this.drawOverlay()
   }
 
-  /** Fit the residual plot's y-range to its data; keep x locked to the main chart. */
-  private syncResidScales(): void {
+  /**
+   * Fit the residual plot's y-range to its data; keep x locked to the main
+   * chart. `fitY` false only re-syncs x (anchor-drag frames).
+   */
+  private syncResidScales(fitY: boolean): void {
     const u1 = this.u1
     const u2 = this.u2
     if (!u1 || !u2) return
@@ -636,6 +910,7 @@ export class PlotController {
     if (typeof sx.min === 'number' && typeof sx.max === 'number') {
       u2.setScale('x', { min: sx.min, max: sx.max })
     }
+    if (!fitY) return
     const resid = this.residV
     if (!resid) return
     let lo = Number.POSITIVE_INFINITY
@@ -747,6 +1022,12 @@ export class PlotController {
     if (!u) return null
     const pk = usePeaks()
     let best: AnchorHit | null = null
+    // Effective distance = true distance + bias (selected peak wins ties).
+    // The old code compared `d + boost` against the UNbiased stored `best.dist`,
+    // so the bias did not survive a cross-peak comparison.
+    // 生效距离 = 真实距离 + 偏置（选中峰优先）。旧代码把加了偏置的距离与未加
+    // 偏置的已存距离比较，跨峰时偏置失真；这里单独记录生效距离。
+    let bestEff = Number.POSITIVE_INFINITY
     const sel = pk.selectedId.value
     for (const p of pk.list.value) {
       const a = this.anchorsOf(p)
@@ -756,12 +1037,22 @@ export class PlotController {
         const dx = px - u.valToPos(pt[0], 'x')
         const dy = py - u.valToPos(pt[1], 'y')
         const d = Math.hypot(dx, dy)
-        if (d <= r && (!best || d + boost < best.dist)) best = { kind, peakId: p.id, dist: d }
+        if (!(d <= r)) return
+        const eff = d + boost
+        if (!best || eff < bestEff) {
+          best = { kind, peakId: p.id, dist: d }
+          bestEff = eff
+        }
       }
       consider('main', a.main, ANCHOR_R)
-      consider('leftHalf', a.leftHalf, ANCHOR_R_SMALL)
-      consider('rightHalf', a.rightHalf, ANCHOR_R_SMALL)
-      consider('quarter', a.quarter, ANCHOR_R_SMALL)
+      // Half/quarter handles are only DRAWN for enabled peaks (a disabled peak
+      // keeps its hollow main dot). Never expose invisible grab targets.
+      // 半高/形状手柄只为启用峰绘制（停用峰只留空心主锚），不得留下不可见抓取点。
+      if (p.enabled) {
+        consider('leftHalf', a.leftHalf, ANCHOR_R_SMALL)
+        consider('rightHalf', a.rightHalf, ANCHOR_R_SMALL)
+        consider('quarter', a.quarter, ANCHOR_R_SMALL)
+      }
     }
     return best
   }
@@ -816,7 +1107,6 @@ export class PlotController {
     const ov = this.overlay
     if (!u || !ov) return
     const ui = useUi()
-    ui.popover.value = null
 
     const p = this.eventToPlot(e)
     if (!this.insidePlot(p)) return
@@ -832,6 +1122,15 @@ export class PlotController {
     const bl = useBaselineWork()
     const baselineActive = step === 'baseline' && bl.active.value
     const anchor = this.anchorsEnabled() ? this.hitTestAnchors(p.x, p.y) : null
+    // A press anywhere in the plot closes the 峰调整 popover — EXCEPT on the
+    // popover's own main anchor: a plain click there re-opens it on pointerup,
+    // and unmounting in between flickers and resets its "重置" baseline.
+    // 图区内按下即关闭峰调整浮层，但按在本浮层所属峰的主锚上时保持打开：单击
+    // 该锚点本就会重新打开它，中途卸载会闪烁并重置「重置」基线。
+    const pop = ui.popover.value
+    if (!(pop && anchor && anchor.kind === 'main' && anchor.peakId === pop.peakId)) {
+      ui.popover.value = null
+    }
     let target: DownTarget
     if (anchor) {
       // 拟合进行中拖锚点 → 自动 停止并保留(红线 #9)
@@ -848,11 +1147,16 @@ export class PlotController {
       // the reference application places peaks with a plain left click — on the placement step
       // the click must NEVER be eaten by point-exclusion, no matter how close
       // to the data it lands (the data line covers the whole spectrum).
-      // Point exclusion: Alt+click anywhere, plain click on other steps.
+      // Point exclusion is Alt+click everywhere (2026-11-25): the fit/report
+      // steps now PLACE a peak on a plain blank click, and a new peak is meant
+      // to land right ON the data curve — a plain click near a data point must
+      // never toggle exclusion there.
+      // 排除点一律 Alt+单击（2026-11-25）：拟合/报告步的普通空白单击改为放峰，
+      // 而新峰恰恰要点在数据曲线上——这两步靠近数据点的普通单击绝不能再触发排除。
       let pt: { idx: number; dist: number } | null = null
       if (baselineActive) {
         pt = this.hitTestPoint(p.x, p.y, BASELINE_POINT_R)
-      } else if (step !== 'baseline' && (e.altKey || step !== 'peaks')) {
+      } else if (step !== 'baseline' && e.altKey) {
         pt = this.hitTestPoint(p.x, p.y)
       }
       if (!pt) target = { t: 'blank' }
@@ -924,7 +1228,10 @@ export class PlotController {
           this.scheduleDragApply(p.x, p.y)
         }
       }
-      this.scheduleOverlayDraw()
+      // A drag frame repaints the overlay itself (applyDrag → pushData →
+      // drawOverlay); queueing a second overlay frame here would only double
+      // the work at 60 Hz.
+      if (this.mode !== 'drag') this.scheduleOverlayDraw()
       return
     }
 
@@ -1004,18 +1311,33 @@ export class PlotController {
       const hit = pd.target.hit
       const pk = usePeaks()
       const peak = pk.list.value.find((q) => q.id === hit.peakId)
-      if (!peak) return
-      if (hit.kind === 'main') {
-        // 单击主锚 = 开关该峰
-        const before = peak.enabled
-        setPeakEnabled(peak.id, !before)
-        pushCommand({
-          label: '峰 开/关',
-          undo: () => setPeakEnabled(peak.id, before),
-          redo: () => setPeakEnabled(peak.id, !before),
-        })
-      } else {
-        selectPeak(peak.id)
+      if (peak) {
+        if (hit.kind !== 'main') {
+          // 手柄单击 = 仅选中（不改拟合内容）。
+          selectPeak(peak.id)
+        } else if (e.altKey) {
+          // Alt+单击主锚 = 显式停用/启用，是图上唯一会改变拟合内容的手势。
+          // 单击绝不能静默开关峰：以前单击主锚会翻 enabled，蓝线（拟合包络）
+          // 上的该峰分量随之消失，而峰仍留在列表里——用户读作“点一下锚点峰就
+          // 丢了”，且没有任何提示。
+          // Alt+click is the ONLY chart gesture that flips "参与拟合". A plain
+          // click never mutates the model: that silently removed the peak from
+          // the blue fitted envelope while it stayed in the peak list.
+          const before = peak.enabled
+          const idx = pk.list.value.findIndex((q) => q.id === peak.id) + 1
+          setPeakEnabled(peak.id, !before)
+          pushCommand({
+            label: '峰 开/关',
+            undo: () => setPeakEnabled(peak.id, before),
+            redo: () => setPeakEnabled(peak.id, !before),
+          })
+          pushToast('info', before ? `已停用 P${idx}（不参与拟合）` : `已启用 P${idx}`)
+        } else {
+          // 单击主锚 = 选中 + 打开峰调整，非破坏性（与右键同一动作）。
+          // Plain click on the main anchor selects the peak and opens the
+          // 峰调整 popover — it never changes the fit.
+          this.openPeakPopover(peak.id)
+        }
       }
     } else if (pd.target.t === 'baseline-point') {
       const bl = useBaselineWork()
@@ -1031,9 +1353,15 @@ export class PlotController {
       const u = this.u1
       const ui = useUi()
       if (!u || !this.insidePlot({ x: pd.lx, y: pd.ly })) return
-      if (ui.step.value === 'peaks') {
+      const step = ui.step.value
+      // Blank plain click on the placement steps places a peak — identical on
+      // peaks / fit / report (2026-11-25: the fit and report steps gain manual
+      // peak addition; placePeakAt schedules the follow-up refit there).
+      // 放峰/拟合/报告三步的空白单击都放峰，行为完全一致（拟合/报告步放峰后由
+      // scheduleFitAfterModelAdd 自动补一轮拟合）。
+      if (step === 'peaks' || step === 'fit' || step === 'report') {
         this.placePeakAt(u.posToVal(pd.lx, 'x'), u.posToVal(pd.ly, 'y'))
-      } else if (ui.step.value !== 'baseline') {
+      } else if (step !== 'baseline') {
         selectPeak(null)
       }
     }
@@ -1048,33 +1376,51 @@ export class PlotController {
     this.drawOverlay()
   }
 
+  /**
+   * Right-click ANYWHERE in the plot = restore the view to the data range.
+   *
+   * It used to open the 峰调整 popover when it landed on a main anchor, so a
+   * reset aimed at a zoomed-in peak — where anchors cover the curve — did
+   * nothing (user report 2026-11-25: 拟合/报告步骤右键要恢复视窗). The popover
+   * keeps its primary gesture: a plain left click on the main anchor.
+   * 图区内任意位置右键 = 视窗复位到数据区域。原先落在主锚上会打开「峰调整」，
+   * 放大看峰时锚点盖住曲线，右键复位就“没反应”；峰调整仍由单击主锚打开。
+   */
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault()
+    if (!this.u1) return
+    useUi().popover.value = null
+    this.resetView()
+  }
+
+  /**
+   * Open / re-anchor the 峰调整 popover on a peak's main anchor. Shared by the
+   * plain left click on the main anchor and the right-click gesture; both are
+   * NON-destructive (select + open the editor, never change the model).
+   * 在主锚位置打开/刷新「峰调整」浮层，供单击与右键共用；两者都不改模型。
+   */
+  private openPeakPopover(peakId: string): void {
     const u = this.u1
-    if (!u) return
-    const p = this.eventToPlot(e)
-    const anchor = this.insidePlot(p) && this.anchorsEnabled() ? this.hitTestAnchors(p.x, p.y) : null
-    const ui = useUi()
     const pk = usePeaks()
-    if (anchor && anchor.kind === 'main') {
-      // 右键主锚 = 峰调整
-      selectPeak(anchor.peakId)
-      const peak = pk.list.value.find((q) => q.id === anchor.peakId)
-      const rect = this.overlay?.getBoundingClientRect()
-      if (peak && rect) {
-        const a = this.anchorsOf(peak)
-        const mx = u.valToPos(a.main[0], 'x')
-        const my = u.valToPos(a.main[1], 'y')
-        ui.popover.value = {
-          peakId: anchor.peakId,
-          cx: rect.left + mx,
-          cy: rect.top + my,
-        }
-      }
-    } else {
-      ui.popover.value = null
-      this.resetView()
+    const ui = useUi()
+    const peak = pk.list.value.find((q) => q.id === peakId)
+    const rect = this.overlay?.getBoundingClientRect()
+    if (!u || !peak || !rect) return
+    selectPeak(peakId)
+    const a = this.anchorsOf(peak)
+    const mx = u.valToPos(a.main[0], 'x')
+    const my = u.valToPos(a.main[1], 'y')
+    const cx = rect.left + mx
+    const cy = rect.top + my
+    // Already open on this very anchor: keep the live popover (its "重置"
+    // baseline belongs to the moment it was opened) instead of remounting it.
+    // 已在该锚点打开时保持原浮层（「重置」基线属于打开时刻），不要重挂。
+    const cur = ui.popover.value
+    if (cur && cur.peakId === peakId && Math.abs(cur.cx - cx) < 1 && Math.abs(cur.cy - cy) < 1) {
+      this.drawOverlay()
+      return
     }
+    ui.popover.value = { peakId, cx, cy }
   }
 
   private onDblClick = (e: MouseEvent): void => {
@@ -1082,8 +1428,44 @@ export class PlotController {
     this.resetView()
   }
 
-  /** Public: shared with status bar double-click / toolbar. */
+  /**
+   * Public: view reset to the whole data range — the chart-header button,
+   * right-click and double-click all land here. Idempotent: with the view
+   * already at the data range nothing is recomputed, so the two `contextmenu`
+   * events of a right double-click cost nothing.
+   * 公共：视窗复位到整个数据范围（图上方按钮 / 右键 / 双击共用）。幂等——已在
+   * 数据范围时不重算，右键双击的两次 contextmenu 事件不产生额外开销。
+   */
   resetView(): void {
+    const u = this.u1
+    const sp = useSpectrum()
+    if (!u || !this.view) {
+      this.refreshChart(true)
+      return
+    }
+    const sx = u.scales.x
+    const full = sp.meta.xMax - sp.meta.xMin
+    const atRange =
+      typeof sx.min === 'number' && typeof sx.max === 'number' &&
+      Number.isFinite(full) && full > 0 &&
+      sx.max - sx.min >= full * (1 - 1e-9) &&
+      sx.min <= sp.meta.xMin + full * 1e-9 &&
+      sx.max >= sp.meta.xMax - full * 1e-9
+    if (atRange) {
+      // x already spans the data: only the y range can have drifted (box
+      // zoom, wheel lock, a range kept across a rebuild).
+      const y = this.autoYRange()
+      const sy = u.scales.y
+      if (
+        typeof sy.min === 'number' && typeof sy.max === 'number' &&
+        Math.abs(sy.min - y.min) <= 1e-9 * Math.abs(y.max - y.min) &&
+        Math.abs(sy.max - y.max) <= 1e-9 * Math.abs(y.max - y.min)
+      ) {
+        return
+      }
+      u.setScale('y', y)
+      return
+    }
     this.refreshChart(true)
   }
 
@@ -1091,42 +1473,40 @@ export class PlotController {
   // peak placement / point exclusion
   // ------------------------------------------------------------------
 
-  private estimateLocalWidth(idx: number): number {
-    const sp = useSpectrum()
-    const xv = sp.x.value
-    const yv = sp.y.value
-    const span = Math.max(sp.meta.xMax - sp.meta.xMin, 1e-12)
-    const fallback = span * 0.03
-    if (!xv || !yv || idx < 0 || idx >= xv.length) return fallback
-    const n = xv.length
-    const win = Math.max(4, Math.round(n * 0.01))
-    let best = idx
-    const lo = Math.max(0, idx - win)
-    const hi = Math.min(n - 1, idx + win)
-    for (let i = lo; i <= hi; i++) if (yv[i] > yv[best]) best = i
-    const half = yv[best] / 2
-    const rightLim = Math.min(n - 1, best + win * 8)
-    const leftLim = Math.max(0, best - win * 8)
-    let xr = best
-    while (xr < rightLim && Math.abs(yv[xr]) > Math.abs(half)) xr++
-    let xl = best
-    while (xl > leftLim && Math.abs(yv[xl]) > Math.abs(half)) xl--
-    let w = xv[xr] - xv[xl]
-    if (!Number.isFinite(w) || w <= 0 || w > span * 0.5) w = fallback
-    return Math.min(Math.max(w, span * 1e-4), span * 0.5)
-  }
-
+  /**
+   * Place a peak at the clicked point.
+   *
+   * Every manually placed peak gets the SAME FWHM (stores/placement.ts), in
+   * x units, converted into the chosen function's own width parameters. The
+   * old code measured the half-height span of the DATA around the click and
+   * fed it straight into a2: (1) a Gaussian's a2 is σ, so each peak came out
+   * 2.35× wider than the feature it was placed on — 2.4× for a Voigt, whose
+   * two width keys BOTH received it; (2) the measurement walked outward from
+   * the tallest point near the click, so the further the click sat from an
+   * apex (shoulders, overlapping peaks, the amorphous halo) the wider the
+   * peak — "在同一区域越放越宽". A narrow common starting width lets the fit
+   * (or the half anchors) widen peaks that need it.
+   * 图上单击放峰：所有手动放置的峰使用同一个 FWHM（stores/placement.ts，x 单位），
+   * 并换算成所选峰形自己的宽度参数。旧实现取点击处数据的半高跨度直接当作 a2：
+   * 高斯的 a2 是 σ，放出的峰比数据特征宽 2.35 倍（Voigt 的两个宽度键都吃到它，
+   * 约 2.4 倍）；而且该度量从点击附近最高点向外走，点得离峰顶越远（肩峰、重叠
+   * 峰、非晶晕）峰越宽——即“同一区域越放越宽”。统一用较窄的起始峰宽，需要更宽
+   * 的峰交给拟合或半高锚去调。
+   */
   private placePeakAt(xVal: number, yVal: number): void {
     const pk = usePeaks()
-    const idx = indexAtX(xVal)
-    const width = this.estimateLocalWidth(idx)
-    const spec = createPeak(pk.defaultFn.value, xVal, yVal, width)
+    const spec = placePeakWithFwhm(pk.defaultFn.value, xVal, yVal, effectivePlaceFwhm())
     selectPeak(spec.id)
     pushCommand({
       label: '放峰',
       undo: () => removePeak(spec.id),
       redo: () => reinsertPeak(spec),
     })
+    // Placing on the fit/report steps changes an already-fitted model: let the
+    // fit store schedule ONE debounced refit (user request 2026-11-25 #4).
+    // 拟合/报告步放峰改变了已拟合的模型：由 fit store 安排一次防抖重拟合。
+    const step = useUi().step.value
+    if (step === 'fit' || step === 'report') scheduleFitAfterModelAdd()
   }
 
   private togglePointExcluded(idx: number): void {
@@ -1270,133 +1650,194 @@ export class PlotController {
     const pk = usePeaks()
     const peak = pk.list.value.find((q) => q.id === hit.peakId)
     if (!peak) return
-    // Cache the data-resolvable width floor once per gesture (scanning the
-    // full x/y arrays on every rAF frame would be wasteful).
-    // 每次手势只计算一次“数据可分辨宽度”下限（每帧扫描全量数据太浪费）。
+    // Cache the data-derived guards once per gesture (scanning the full x/y
+    // arrays on every rAF frame would be wasteful).
+    // 每次手势只计算一次数据导出的宽度上下限（每帧扫描全量数据太浪费）。
     const sp = useSpectrum()
     const ctx = guardContextFrom(sp.x.value ?? [], sp.y.value ?? [])
+    const raw = toRaw(peak)
     this.drag = {
       peakId: peak.id,
+      raw,
       kind: hit.kind,
-      startP: { ...peak.p },
+      startP: { ...raw.p },
       startGeom: this.geomOf(peak),
       sx,
       sy,
       minWidth: ctx ? minMeaningfulWidth(ctx) : 0,
+      maxWidth: ctx ? Math.max(ctx.span, 1e-12) : Number.POSITIVE_INFINITY,
+      ctx,
     }
     this.mode = 'drag'
     selectPeak(peak.id)
+    // Dragging moves the anchor away from the fixed-position popover: close it
+    // instead of leaving it pinned in space.
+    // 拖拽会让锚点离开固定定位的浮层，直接关闭，避免浮层悬在旧位置。
+    useUi().popover.value = null
   }
 
   private dragLatest: { x: number; y: number } | null = null
 
   private scheduleDragApply(x: number, y: number): void {
     this.dragLatest = { x, y }
-    if (this.rafId) return
-    this.rafId = requestAnimationFrame(() => {
-      this.rafId = 0
+    if (this.dragRaf) return
+    this.dragRaf = requestAnimationFrame(() => {
+      this.dragRaf = 0
       const d = this.dragLatest
       if (d && this.mode === 'drag') this.applyDrag(d.x, d.y)
     })
+  }
+
+  /**
+   * Keep a shape-anchor target where it has a solution:
+   *  - a half-height flank never crosses the peak center;
+   *  - a half width never goes under what the sampled data can resolve;
+   *  - the FW25 crossing always lies beyond the half crossing.
+   * The anchor therefore STOPS at the limit under the pointer — it is never
+   * solved and then thrown away (the old code reset the whole width to its
+   * drag-start value as soon as ANY width key dipped below the floor, which
+   * the user saw as a sudden flip back).
+   * 把形状锚的目标限制在有解的位置：半高侧翼不越过峰心、半宽不低于数据可分辨
+   * 下限、FW25 交点必在半高交点之外。锚点在极限处「停住」而不是被求解后再丢弃
+   * （旧实现只要任一宽度键低于下限就把整个宽度弹回拖动起点——即用户看到的突然翻回）。
+   */
+  private clampShapeTarget(d: DragState, targetX: number): number {
+    const c = d.startGeom.centerX
+    if (!Number.isFinite(targetX)) return c
+    if (d.kind === 'quarter') {
+      const half = d.startGeom.rightHalfX
+      const q0 = d.startGeom.quarterX
+      if (half === null || q0 === null) return targetX
+      return Math.max(targetX, half + (q0 - half) * 1e-3)
+    }
+    const sign = d.kind === 'leftHalf' ? -1 : 1
+    const cross = d.kind === 'leftHalf' ? d.startGeom.leftHalfX : d.startGeom.rightHalfX
+    const h0 = cross === null ? Number.NaN : sign * (cross - c)
+    if (!(h0 > 0)) return targetX
+    // Narrowest reachable half width, judged by the peak's EFFECTIVE FWHM
+    // (2026-11-25): the old per-key floor (every free width key on the data
+    // step) locked the drag whenever ONE width key sat at the registry floor —
+    // a fitted Voigt legally carries γ = 1e-12 (pure-Gaussian limit), which
+    // made sMin enormous and the half anchor immovable on ALL THREE peaks.
+    // The effective FWHM of such a peak is perfectly normal, so floor it by
+    // the FWHM the data can resolve instead.
+    // 下限改按有效 FWHM 判定：旧实现按「每个自由宽度键都到数据步长」算下限，
+    // 拟合后的 Voigt 合法地带着 γ=1e-12（纯高斯极限）——sMin 巨大，三个峰的
+    // 半高锚全部拖不动。这种峰的有效 FWHM 完全正常，按数据可分辨的 FWHM 兜底。
+    const l0 = d.startGeom.leftHalfX
+    const r0 = d.startGeom.rightHalfX
+    const fwhm0 = l0 !== null && r0 !== null ? r0 - l0 : Number.NaN
+    const h = sign * (targetX - c)
+    if (!Number.isFinite(fwhm0) || !(fwhm0 > 0)) {
+      // Effective width unknowable (no half-max crossings): keep only the
+      // never-cross-the-center rule.
+      // 有效峰宽不可测（无半高交点）：只保留「不得越过峰心」规则。
+      return c + sign * Math.max(h, h0 * 1e-6)
+    }
+    const sMin = (FWHM_FLOOR_SIGMAS * d.minWidth) / fwhm0
+    // …but never wider than the start, so a peak that already sits below the
+    // floor can still be dragged OUT (no jump on the first frame).
+    const hMin = h0 * Math.min(1, sMin)
+    return c + sign * Math.max(h, hMin)
   }
 
   private applyDrag(px: number, py: number): void {
     const u = this.u1
     const d = this.drag
     if (!u || !d) return
-    const pk = usePeaks()
-    const peak = pk.list.value.find((q) => q.id === d.peakId)
-    if (!peak) return
+    const raw = d.raw
+    const locked = raw.locked
+    // Solved values land here first and are written to the RAW parameter
+    // object at the end — never through the Vue proxy (see header).
+    const next: ParamValues = {}
 
     const dx = u.posToVal(px, 'x') - u.posToVal(d.sx, 'x')
     const dy = u.posToVal(py, 'y') - u.posToVal(d.sy, 'y')
 
     if (d.kind === 'main') {
       // 主锚：水平拖 = 中心；垂直拖 = 幅值（尊重锁定）
-      if (!peak.locked['a1']) peak.p['a1'] = d.startP['a1'] + dx
-      if (!peak.locked['a0']) {
+      if (!locked['a1']) next['a1'] = (d.startP['a1'] ?? 0) + dx
+      if (!locked['a0']) {
         const startH = d.startGeom.height
         const targetH = startH + dy
+        const a0 = d.startP['a0'] ?? 0
         if (Math.abs(startH) > 1e-12) {
-          peak.p['a0'] = d.startP['a0'] * (targetH / startH)
+          next['a0'] = a0 * (targetH / startH)
         } else {
-          peak.p['a0'] = d.startP['a0'] + dy
+          next['a0'] = a0 + dy
         }
       }
     } else {
-      // 半高锚 / FW25 形状锚：几何反解宽度与形状参数（另一侧保持不动）
-      const targetX = u.posToVal(px, 'x')
-      const solved = solveAnchorDrag({
-        fn: peak.fn,
+      // 半高锚 / FW25 形状锚：反解宽度与形状参数。对称峰（高斯/Voigt）按半宽比例
+      // 精确缩放，锚点就在指针下；非对称峰保持另一侧不动（见 anchorSolve.ts）。
+      const targetX = this.clampShapeTarget(d, u.posToVal(px, 'x'))
+      const solved = solveAnchorDragFast({
+        fn: raw.fn,
         startP: d.startP,
         startGeom: d.startGeom,
         kind: d.kind,
         targetX,
-        locked: peak.locked,
+        locked,
+        // The iterative FW25 solve starts from the previous frame's result.
+        seedP: d.kind === 'quarter' ? raw.p : undefined,
       })
-      // REPRODUCED FAILURE (2026-10-20): dragging a half-height anchor ACROSS
-      // the peak center has no geometric solution; the inverse solve runs to
-      // the registry floor (a2 = 1e-12). Such a peak is narrower than one data
-      // step — its model is zero at every sample, the fit's width Jacobian
-      // vanishes and the ±50 % soft box re-anchors on 1e-12 forever, so no
-      // later fit can recover it ("手调半峰宽后无法进行后续拟合"). Reject a
-      // degenerate solve and keep the drag-start width instead.
-      // 复现的故障：半高锚拖过峰心没有几何解，反解会一路跑到注册表下限
-      // (a2 = 1e-12)。这种峰窄于一个数据步长——所有采样点模型为零、拟合宽度
-      // 雅可比消失，±50% 软约束又永远锚在 1e-12，此后任何拟合都无法恢复它。
-      // 这里拒绝退化解，保留拖拽起点的宽度。
-      const minW = d.minWidth
-      let degenerate = false
-      if (minW > 0) {
-        for (const k of widthKeysOfSpec(peak)) {
-          const v = solved[k]
-          if (typeof v === 'number' && (!Number.isFinite(v) || v < minW)) degenerate = true
-        }
+      for (const k of Object.keys(solved)) {
+        const v = solved[k]
+        if (typeof v === 'number' && Number.isFinite(v)) next[k] = v
       }
-      // A half-height flank can never cross the peak center: a target on the
-      // opposite side has NO geometric solution (the solver then just
-      // collapses the width toward zero). Reject the whole solve so the
-      // anchor simply stops at the last valid position.
-      // 半高侧翼不可能越过峰心：目标点落在对侧时根本没有几何解（反解只会把
-      // 宽度压向零）。整次反解作废，锚点停在最后一个有效位置。
-      const centerX = d.startGeom.centerX
-      if (
-        (d.kind === 'leftHalf' && targetX >= centerX) ||
-        (d.kind === 'rightHalf' && targetX <= centerX)
-      ) {
-        degenerate = true
-      }
-      if (!degenerate) {
-        for (const k of Object.keys(solved)) {
-          const v = solved[k]
-          if (typeof v === 'number' && Number.isFinite(v)) peak.p[k] = v
-        }
-      } else {
-        // Snap the width back to the drag-start value: a gesture that crossed
-        // the center must not leave a half-collapsed peak behind (the last
-        // still-valid rAF frame used to be kept, so releasing past the center
-        // could still shrink the peak ~5× and degrade the next fit).
-        // 把宽度回退到拖拽起点：越过峰心的手势不能留下“半塌缩”的峰（以前会保留
-        // 最后一个仍有效的 rAF 帧，松手在峰心另一侧时峰仍会缩窄约 5 倍）。
-        for (const k of widthKeysOfSpec(peak)) {
-          if (typeof d.startP[k] === 'number') peak.p[k] = d.startP[k]
+      // Sanity ceiling only (2026-11-25): the old per-key data-step clamp
+      // (`Math.max(v, d.minWidth)`) is GONE. A fitted Voigt legally carries a
+      // width key at its registry floor (γ = 1e-12, pure-Gaussian limit) —
+      // clamping THAT key up to one data step ballooned the peak's effective
+      // FWHM and made the drag solve fight the clamp every frame. The drag
+      // TARGET is already floored by effective FWHM in clampShapeTarget; here
+      // only a non-finite solve falls back to the start value and an absurd
+      // magnitude gets capped.
+      // 这里只留合理性上限（2026-11-25）：旧的逐键数据步长钳制已删除——拟合后的
+      // Voigt 合法地带有注册表下限的宽度键（γ=1e-12，纯高斯极限），把它钳到一个
+      // 数据步长会把有效峰宽撑大、拖动反解每帧都在和钳制打架。拖动目标的有效
+      // FWHM 下限已在 clampShapeTarget 处理；这里只兜底非有限反解与荒谬量级。
+      const ctx = d.ctx
+      if (ctx) {
+        for (const k of widthKeysOfSpec(raw)) {
+          const v = next[k]
+          if (typeof v !== 'number') continue
+          if (!Number.isFinite(v)) {
+            next[k] = d.startP[k] ?? v
+            continue
+          }
+          const top = Math.max(d.maxWidth * 1e3, Math.abs(d.startP[k] ?? 0))
+          if (Math.abs(v) > top) next[k] = Math.sign(v) * top
         }
       }
       // Area-parameterized peaks (EMG/GMG/HVL/NLC) would sink as they widen:
       // hold the peak height constant while dragging width/shape anchors.
-      if (!peak.locked['a0'] && d.startGeom.height > 1e-12) {
-        const g = measurePeakGeometry(peak.fn, peak.p)
+      // Height-normalized bells (GAUSS / VOIGT / …) skip this — it used to
+      // cost one extra geometry measurement per frame for a ratio of exactly 1.
+      if (!locked['a0'] && isAreaParamPeakFn(raw.fn) && d.startGeom.height > 1e-12) {
+        const g = measurePeakGeometry(raw.fn, next)
         if (g.height > 1e-12) {
-          const nextA0 = (peak.p['a0'] * d.startGeom.height) / g.height
+          const nextA0 = ((d.startP['a0'] ?? 0) * d.startGeom.height) / g.height
           // A non-finite / absurd amplitude would freeze the peak in the
           // fitter's step guard; only accept a sane rescale.
           // 非有限/离谱的幅值会让峰在拟合步长守卫中被冻结，只接受合理缩放。
-          if (Number.isFinite(nextA0) && Math.abs(nextA0) < 1e12 * Math.max(1e-12, Math.abs(d.startP['a0']))) {
-            peak.p['a0'] = nextA0
+          if (Number.isFinite(nextA0) && Math.abs(nextA0) < 1e12 * Math.max(1e-12, Math.abs(d.startP['a0'] ?? 0))) {
+            next['a0'] = nextA0
           }
         }
       }
     }
+    // Write through to the raw object: no reactive trigger, no Vue re-render
+    // until the gesture is committed (commitDrag bumps curvesVersion).
+    // 写入原始对象：不触发响应式、不重渲染 Vue，松手时由 commitDrag 统一刷新。
+    let changed = false
+    for (const k of Object.keys(next)) {
+      if (raw.p[k] !== next[k]) {
+        raw.p[k] = next[k]
+        changed = true
+      }
+    }
+    if (!changed) return
     this.refreshChart(false, d.peakId)
     this.updateHoverReadout()
   }
@@ -1407,9 +1848,9 @@ export class PlotController {
     const pk = usePeaks()
     const peak = pk.list.value.find((q) => q.id === d.peakId)
     if (!peak) return
-    const before = { ...d.startP }
-    const after = { ...peak.p }
-    if (JSON.stringify(before) === JSON.stringify(after)) return
+    const before = d.startP
+    const after = { ...d.raw.p }
+    if (Object.keys(before).every((k) => before[k] === after[k]) && Object.keys(before).length === Object.keys(after).length) return
     const spec = peak
     const label =
       d.kind === 'main'
@@ -1428,6 +1869,9 @@ export class PlotController {
         pk.curvesVersion.value++
       },
     })
+    // One notification for the whole gesture: the panels read the new values
+    // and the chart runs a full (cache-consistent) pass.
+    pk.curvesVersion.value++
   bumpEdit()
   }
 
@@ -1578,9 +2022,9 @@ export class PlotController {
   // ------------------------------------------------------------------
 
   private scheduleOverlayDraw(): void {
-    if (this.rafId) return
-    this.rafId = requestAnimationFrame(() => {
-      this.rafId = 0
+    if (this.overlayRaf) return
+    this.overlayRaf = requestAnimationFrame(() => {
+      this.overlayRaf = 0
       this.drawOverlay()
     })
   }
@@ -1873,14 +2317,17 @@ export class PlotController {
         if (pt) {
           const label =
             ha.kind === 'main'
-              ? '拖动：峰位 / 幅值'
+              ? '拖动：峰位 / 幅值 · 单击：峰调整'
               : ha.kind === 'quarter'
                 ? '拖动：形状 (FW25)'
                 : '拖动：峰宽 / 不对称'
-          const tx = px(pt[0]) + 12
+          const tx0 = px(pt[0]) + 12
           const ty = py(pt[1]) - 12
           ctx.font = '11px system-ui, sans-serif'
           const w = ctx.measureText(label).width + 12
+          // Keep the (now longer) hint inside the plot area.
+          // 提示文变长后夹在绘图区内，避免右缘被裁掉。
+          const tx = Math.max(4, Math.min(tx0, u.bbox.width / uPlot.pxRatio - w - 4))
           ctx.fillStyle = this.pal.plotBg
           ctx.globalAlpha = 0.92
           ctx.beginPath()

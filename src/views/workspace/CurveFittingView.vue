@@ -18,7 +18,10 @@
       <div class="cfwb-body">
         <StepsRail />
         <PlotArea />
-        <aside class="cfwb-side">
+        <!-- 批量拟合 step: a WIDE tab on the right for the thumbnail grid
+             (2026-11-25 user request: 「批量拟合改为一个大tab在右侧」). /
+             批量拟合步骤：右侧加宽的面板，容纳缩略图网格。 -->
+        <aside class="cfwb-side" :class="{ 'is-wide': ui.step.value === 'batch' }">
           <component :is="activePanel" />
         </aside>
       </div>
@@ -74,6 +77,7 @@ import BaselinePanel from '@/components/curvefit/panels/BaselinePanel.vue'
 import PeaksPanel from '@/components/curvefit/panels/PeaksPanel.vue'
 import FitPanel from '@/components/curvefit/panels/FitPanel.vue'
 import ReportPanel from '@/components/curvefit/panels/ReportPanel.vue'
+import BatchPanel from '@/components/curvefit/panels/BatchPanel.vue'
 import PolymerPanel from '@/components/curvefit/panels/PolymerPanel.vue'
 import '@/components/curvefit/styles/tokens.css'
 import '@/components/curvefit/styles/base.css'
@@ -96,6 +100,7 @@ const PANELS = {
   peaks: PeaksPanel,
   fit: FitPanel,
   report: ReportPanel,
+  batch: BatchPanel,
   polymer: PolymerPanel,
 } as const
 
@@ -248,6 +253,11 @@ watch(
   padding: 10px;
   border-left: 1px solid var(--border);
   background: var(--bg-1);
-  transition: background-color var(--speed) ease;
+  transition: background-color var(--speed) ease, width var(--speed) ease;
+}
+/* 以当前为基准批量拟合: two mode cards side by side + thumbnail grid need
+   more room than the 330 px step panels. */
+.cfwb-side.is-wide {
+  width: clamp(420px, 44vw, 620px);
 }
 </style>

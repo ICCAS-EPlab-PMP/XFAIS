@@ -50,6 +50,19 @@ const ROUTE_RULES: RouteRule[] = [
   { routeName: 'png-generate', keywords: ['png', '预览图'] },
   { routeName: 'pyfai-calib', keywords: ['calib2', 'pyfai 安装'] },
   { routeName: 'cell-calibrant-generator', keywords: ['标样生成', '理论峰位', 'cif'] },
+  // v0.5.0: remote data sync + lossless compression. '远端'/'下载' phrasings
+  // deliberately NOT listed — '下载' would shadow RemoteDataView's own
+  // download; the assistant routes on module nouns instead.
+  // v0.5.0：远程数据同步 + 数据无损压缩。刻意不收录「远端」「下载」——
+  // 「下载」会遮蔽远程数据同步页自身的下载动作；按模块名词路由。
+  {
+    routeName: 'remote-data',
+    keywords: ['远程数据同步', '远程数据', 'sftp', '远端数据', '缓存池', 'remote data'],
+  },
+  {
+    routeName: 'compress',
+    keywords: ['无损压缩', '压缩', 'bitshuffle', 'lz4', 'deflate', 'compress'],
+  },
   // Transmission measurement (2026-10-25). '测透过'/'透过率测量' double-hit
   // phrasings like "直通光测透过率" so the module outranks calibration's '直通'
   // keyword on ties, while a bare "背景扣除导入透过率" still ties into
@@ -359,6 +372,24 @@ export function decideOptionsViaRules(routeName: string, intent: string): Option
     }
   }
 
+  // v0.5.0: 数据无损压缩模块 — 输入形态与递归开关（compress view 词汇）。
+  if (routeName === 'compress') {
+    if (/文件夹|整个目录|directory|folder/.test(text) && !/多选|文件列表/.test(text)) {
+      options.mode = 'folder'
+      reasons.mode = '提到文件夹/目录 → folder 模式 / folder mode named'
+    } else if (/多选|文件列表|若干文件|files?\b/.test(text)) {
+      options.mode = 'files'
+      reasons.mode = '点名文件列表 → files 模式 / files mode named'
+    }
+    if (/含子|递归|包含子文件夹|recursive|subfolder/.test(text)) {
+      options.recursive = 'true'
+      reasons.recursive = '要求递归子文件夹 / recursive scan requested'
+    } else if (/不递归|仅当前|顶层|top[- ]?level/.test(text)) {
+      options.recursive = 'false'
+      reasons.recursive = '明确不递归 / no recursion requested'
+    }
+  }
+
   if (Object.keys(options).length === 0) return null
   return { routeName, options, reasons, confidence: 0.8, provider: 'rules' }
 }
@@ -367,6 +398,14 @@ export function decideOptionsViaRules(routeName: string, intent: string): Option
 export function moduleOptionLabel(routeName: string, key: string, value: string | string[]): string {
   if (routeName === 'calibration' && key === 'mode' && typeof value === 'string') {
     return ({ calibrant: '标样校正', internal: '内标定标', com: '直通光定心' } as Record<string, string>)[value] ?? value
+  }
+  if (routeName === 'compress' && typeof value === 'string') {
+    if (key === 'mode') {
+      return ({ folder: '文件夹', files: '文件列表' } as Record<string, string>)[value] ?? value
+    }
+    if (key === 'recursive') {
+      return value === 'true' ? '递归子文件夹' : '不递归'
+    }
   }
   if (routeName === 'orientation-analysis' && key === 'methods' && Array.isArray(value)) {
     const names: Record<string, string> = {
