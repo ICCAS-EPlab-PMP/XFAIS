@@ -6,7 +6,7 @@
         <h1>{{ t('compress.title') }}</h1>
         <p class="cp-subtitle">{{ t('compress.subtitle') }}</p>
       </div>
-      <span class="cp-badge">v0.5.0</span>
+      <span class="cp-badge">v{{ APP_VERSION }}</span>
     </header>
 
     <!-- Step rail / 步骤条 -->
@@ -137,6 +137,11 @@
           <strong class="cp-stat-value">{{ probe.stats.hdf5Count ?? 0 }}</strong>
           <span class="cp-stat-sub">{{ humanBytes(probe.stats.hdf5Bytes ?? 0) }}</span>
         </div>
+        <div class="cp-stat" :data-testid="testIds.compressEdfCount">
+          <span class="cp-stat-label">{{ t('compress.source.edfCount') }}</span>
+          <strong class="cp-stat-value">{{ probe.stats.edfCount ?? 0 }}</strong>
+          <span class="cp-stat-sub">{{ humanBytes(probe.stats.edfBytes ?? 0) }}</span>
+        </div>
         <div class="cp-stat">
           <span class="cp-stat-label">{{ t('compress.source.totalSize') }}</span>
           <strong class="cp-stat-value">{{ humanBytes(probe.stats.totalBytes ?? 0) }}</strong>
@@ -155,7 +160,7 @@
         <summary>{{ t('compress.source.sampleTitle', { n: probe.sample.length }) }}</summary>
         <ul>
           <li v-for="item in probe.sample" :key="item.path">
-            <span class="cp-kind">{{ item.kind === 'tiff' ? 'TIFF' : 'HDF5' }}</span>
+            <span class="cp-kind">{{ kindLabel(item.kind) }}</span>
             <span class="cp-sample-name" :title="item.path">{{ item.name }}</span>
             <span class="cp-sample-size">{{ humanBytes(item.size) }}</span>
           </li>
@@ -206,12 +211,12 @@
 
         <p v-if="trial.note" class="cp-hint">{{ trial.note }}</p>
 
-        <div v-if="Object.keys(trial.checks).length > 0" class="cp-checks">
+        <div v-if="trialChecks.length > 0" class="cp-checks">
           <span class="cp-label">{{ t('compress.trial.checksTitle') }}</span>
           <ul>
-            <li v-for="(value, key) in trial.checks" :key="key">
-              <span class="cp-check-icon" :class="value ? 'cp-ok' : 'cp-bad'">{{ value ? '✓' : '✕' }}</span>
-              {{ checkLabel(String(key)) }}
+            <li v-for="entry in trialChecks" :key="entry.key">
+              <span class="cp-check-icon" :class="entry.value ? 'cp-ok' : 'cp-bad'">{{ entry.value ? '✓' : '✕' }}</span>
+              {{ checkLabel(entry.key) }}
             </li>
           </ul>
           <p v-if="trial.pages" class="cp-hint">{{ t('compress.trial.pagesValue', { n: trial.pages }) }}</p>
@@ -358,7 +363,7 @@
             <tbody>
               <tr v-for="row in visibleRows" :key="row.path">
                 <td class="cp-cell-path" :title="row.path">{{ basename(row.path) }}</td>
-                <td>{{ row.kind === 'tiff' ? 'TIFF' : 'HDF5' }}</td>
+                <td>{{ kindLabel(row.kind) }}</td>
                 <td class="cp-num">{{ humanBytes(row.originalBytes) }}</td>
                 <td class="cp-num">{{ row.compressedBytes > 0 ? humanBytes(row.compressedBytes) : '—' }}</td>
                 <td class="cp-num cp-ratio">{{ row.ratio > 0 ? formatRatio(row.ratio) : '—' }}</td>
@@ -405,6 +410,10 @@
  */
 import { computed, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+// The version badge reads package.json (single source of truth) — hardcoding
+// it here left a stale "v0.5.0" on screen after the 0.5.1 bump.
+// 版本徽标读 package.json（唯一来源）：此处原本硬编码，升到 0.5.1 后会显示过期版本。
+import { version as APP_VERSION } from '../../../package.json'
 import TaskProgressBar from '@/components/business/TaskProgressBar.vue'
 import ServerPickerButton from '@/components/business/ServerPickerButton.vue'
 import { useToast } from '@/lib/toast'
@@ -415,9 +424,11 @@ interface ProbeStats {
   totalCount: number
   tiffCount: number
   hdf5Count: number
+  edfCount?: number
   totalBytes: number
   tiffBytes: number
   hdf5Bytes: number
+  edfBytes?: number
 }
 
 interface SampleRow {
@@ -558,7 +569,16 @@ function checkLabel(key: string): string {
   if (key === 'noDupJsonDescription') return t('compress.trial.checks.noDupJsonDescription')
   if (key === 'datasets') return t('compress.trial.checks.datasets')
   if (key === 'attrs') return t('compress.trial.checks.attrs')
+  if (key === 'headers') return t('compress.trial.checks.headers')
+  if (key === 'imageLoader') return t('compress.trial.checks.imageLoader')
+  if (key === 'frames') return t('compress.trial.checks.frames')
   return key
+}
+
+function kindLabel(kind: string): string {
+  if (kind === 'tiff') return 'TIFF'
+  if (kind === 'edf') return 'EDF'
+  return 'HDF5'
 }
 
 function statusLabel(status: string): string {
@@ -576,6 +596,16 @@ function statusClass(status: string): string {
 const visibleRows = computed<FileRow[]>(() => {
   if (!report.value) return []
   return report.value.files.slice(0, 300)
+})
+
+// 校验明细只展示布尔项（frameCount 等数值经由下方的页数/数据集行显示）。
+// Verification list shows booleans only; numeric counts (frameCount) surface
+// through the pages/datasets lines below.
+const trialChecks = computed<Array<{ key: string; value: boolean }>>(() => {
+  if (!trial.value) return []
+  return Object.entries(trial.value.checks)
+    .filter(([, value]) => typeof value === 'boolean')
+    .map(([key, value]) => ({ key, value: Boolean(value) }))
 })
 
 function switchMode(next: Mode): void {
@@ -646,7 +676,7 @@ async function pickFiles(): Promise<void> {
     const result = await transport.selectFiles({
       multiSelections: true,
       filters: [
-        { name: 'TIFF / HDF5', extensions: ['tif', 'tiff', 'h5', 'hdf5', 'nxs', 'hdf'] },
+        { name: 'TIFF / HDF5 / EDF', extensions: ['tif', 'tiff', 'h5', 'hdf5', 'nxs', 'hdf', 'edf'] },
       ],
     })
     if (!result) return

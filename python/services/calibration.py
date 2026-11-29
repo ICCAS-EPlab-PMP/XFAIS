@@ -472,7 +472,20 @@ def _resolve_calibrant(
             raise FileNotFoundError(
                 f"Calibrant file not found: {path} / 未找到标样文件：{path}"
             )
-        calibrant = calibrant_mod.Calibrant(filename=str(path))
+        try:
+            calibrant = calibrant_mod.Calibrant(filename=str(path))
+        except ValueError as exc:
+            # pyFAI ≥2026.9 raises its own English-only ValueError HERE for a
+            # file that exists but carries no d-spacing lines; surface OUR
+            # bilingual message instead (older pyFAI constructs an empty
+            # Calibrant, which the d-spacing check below still catches).
+            # pyFAI ≥2026.9 对「文件存在但无 d 间距」的标样文件在构造时就抛
+            # 纯英文 ValueError；此处换成我们自己的双语报错（旧版 pyFAI 会
+            # 构造出空标样，由下方的 d 间距检查兜底）。
+            raise ValueError(
+                f"Calibrant file '{path.name}' contains no d-spacings. / "
+                f"标样文件 “{path.name}” 不含 d 间距数据。"
+            ) from exc
         name_used = path.stem
     else:
         raise ValueError(
@@ -481,9 +494,32 @@ def _resolve_calibrant(
         )
 
     # Sync the ring 2θ list to the session wavelength (PEP8 property setter).
+    # NOTE pyFAI ≥2026.9: ``Calibrant(filename=...)`` lazy-loads the .D file,
+    # so a file WITHOUT d-spacing lines surfaces pyFAI's raw English
+    # ``ValueError`` HERE (at first d-spacing access, i.e. the wavelength
+    # sync), not at construction — translate it into our bilingual message.
+    # Older pyFAI parses eagerly, keeps an empty d-spacing list and falls into
+    # the explicit ``has_dspacing`` branch below with the same wording.
     # 将环 2θ 列表与会话波长同步（PEP8 属性赋值）。
-    calibrant.wavelength = float(wavelength_m)
-    if not len(calibrant.dspacing):
+    # 注：pyFAI ≥2026.9 的 ``Calibrant(filename=...)`` 惰性加载 .D 文件，
+    # 「文件存在但无 d 间距」的原始英文 ValueError 在首次访问 dspacing（即
+    # 此处波长同步）时才抛出——统一翻译为双语报错。旧版 pyFAI 急切解析、
+    # 留下空 d 间距列表，落到下方显式检查并给出相同措辞。
+    try:
+        calibrant.wavelength = float(wavelength_m)
+        has_dspacing = bool(len(calibrant.dspacing))
+    except ValueError as exc:
+        filename = getattr(calibrant, "filename", None) or ""
+        if filename:
+            raise ValueError(
+                f"Calibrant file '{Path(str(filename)).name}' contains no "
+                f"d-spacings. / 标样文件 “{Path(str(filename)).name}” 不含 d 间距数据。"
+            ) from exc
+        raise ValueError(
+            f"Calibrant '{name_used}' has no d-spacings. / "
+            f"标样 “{name_used}” 不含 d 间距数据。"
+        ) from exc
+    if not has_dspacing:
         raise ValueError(
             f"Calibrant '{name_used}' has no d-spacings. / "
             f"标样 “{name_used}” 不含 d 间距数据。"

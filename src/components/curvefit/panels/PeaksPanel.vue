@@ -18,8 +18,9 @@ import { detectPeaks, evalPeakAt, estimateFwhm } from '@/lib/curvefit/core-bridg
 import { estimateLocalWidth } from '@/lib/fitEngine'
 import { startFit } from '@/lib/curvefit/stores/fit'
 import { useSpectrum } from '@/lib/curvefit/stores/spectrum'
-import { fmtSig } from '@/lib/curvefit/utils/format'
+import { fmtSig, parseNum } from '@/lib/curvefit/utils/format'
 import { guardContextFrom, repairPeakParams, widthKeysOfSpec } from '@/lib/curvefit/utils/paramGuard'
+import { isOpenParamBurst, mergeParamEdit, settleParamEdit } from '@/lib/curvefit/utils/liveParamEdit'
 
 const pk = usePeaks()
 const ui = useUi()
@@ -77,22 +78,71 @@ function run自动拟合(): void {
   }
 }
 
-const rows = computed(() =>
-  pk.list.value.map((p, i) => {
+// -- placement shape + width (2026-11-25) -------------------------------------
+
+/**
+ * One-click shapes. Voigt is the default (user request: 「一般放峰都默认
+ * VOIGT峰型，用户可以点切换为高斯」); every other registry shape stays
+ * reachable through the select next to the switch.
+ * 一键切换峰形：默认 Voigt（用户要求），点「高斯」即切换；其余峰形在旁边的下拉里。
+ */
+const QUICK_FNS: { id: PeakFnId; label: string }[] = [
+  { id: 'voigt', label: 'Voigt' },
+  { id: 'gauss', label: '高斯' },
+]
+
+function setQuickFn(id: PeakFnId): void {
+  pk.defaultFn.value = id
+}
+
+const placeFwhmText = computed(() => {
+  const v = pk.effectivePlaceFwhm()
+  return typeof v === 'number' && Number.isFinite(v) ? fmtSig(v, 4) : '—'
+})
+
+function onPlaceFwhm(e: Event): void {
+  const el = e.target as HTMLInputElement
+  // text box with inputmode="numeric": parse the text (valueAsNumber is NaN here)
+  const v = parseNum(el.value)
+  pk.setPlaceFwhm(Number.isFinite(v) && v > 0 ? v : null)
+  el.value = placeFwhmText.value
+}
+
+function resetPlaceFwhm(): void {
+  pk.setPlaceFwhm(null)
+  pushToast('info', '放峰峰宽已恢复为自动估计')
+}
+
+// -- peak list / editor --------------------------------------------------------
+
+/**
+ * The rows depend on curvesVersion on purpose: an anchor drag writes the
+ * peak's raw parameter object for the whole gesture (no Vue re-render per
+ * frame) and bumps curvesVersion once on release — this is what makes the
+ * list pick the new values up.
+ * rows 刻意依赖 curvesVersion：锚点拖动期间只写峰的原始参数对象（不逐帧触发
+ * Vue），松手时 bump 一次——峰列表靠它读到新值。
+ */
+const rows = computed(() => {
+  const version = pk.curvesVersion.value
+  return pk.list.value.map((p, i) => {
     const meta = PEAK_FN_MAP.get(p.fn)
     const res = pk.resultById.value.get(p.id)
     const h = evalPeakAt(p.fn, p.p, p.p.a1)
     const fwhm = res ? res.fwhm : estimateFwhm(p.fn, p.p, h)
     return {
       p,
+      // `version` is carried on the row (and rendered as a data attribute):
+      // it is what makes this computed depend on curvesVersion.
+      version,
       index: i + 1,
       fnLabel: meta?.name ?? p.fn,
       center: res ? res.center : p.p.a1,
       height: res ? res.height : h,
       fwhm,
     }
-  }),
-)
+  })
+})
 
 function onDefaultFn(id: string): void {
   pk.defaultFn.value = id as PeakFnId
@@ -143,46 +193,71 @@ const selectedIndex = computed(() => {
   return i >= 0 ? i + 1 : 0
 })
 
-function onParam(key: string, v: number): void {
+/** Editor rows — re-read on curvesVersion for the same reason as `rows`. */
+const selectedParams = computed(() => {
+  const version = pk.curvesVersion.value
+  const p = selectedPeak.value
+  const meta = selectedMeta.value
+  if (!p || !meta) return []
+  return meta.params.map((pm) => ({ pm, value: p.p[pm.key] ?? 0, locked: !!p.locked[pm.key], version }))
+})
+
+/**
+ * Parameter edit entry (2026-11-25, live editing). `live` = applied while
+ * typing / arrow-stepping: silent width guard, value folded into a merged
+ * undo burst (utils/liveParamEdit.ts). Commit (Enter / blur) settles the
+ * burst and toasts only when the effective FWHM was really corrected.
+ * 参数编辑入口（实时编辑）。live=输入/步进即应用：宽度守卫静默生效，值并入
+ * 合并撤销爆发；回车/失焦结算爆发，且只有有效 FWHM 确实被修正才提示。
+ */
+function onParam(key: string, v: number, live = false): void {
   const p = selectedPeak.value
   if (!p) return
   if (!Number.isFinite(v)) return
-  // Same data-resolvable width floor as the chart anchors (paramGuard.ts):
-  // typing 0 / 1e-12 used to create a peak the fit can never recover because
-  // its model is zero at every sample (zero width Jacobian) and the ±50 %
-  // soft box keeps it collapsed on every later run.
-  // 与图上锚点相同的数据可分辨宽度下限（paramGuard.ts）：输入 0 / 1e-12 曾会
-  // 造出拟合永远无法恢复的峰——所有采样点模型为零（宽度雅可比为零），且 ±50%
-  // 软约束每次又把它按回塌缩值。
+  // Same effective-FWHM guard as the chart anchors (paramGuard.ts): a Voigt's
+  // legal near-zero secondary key (γ = 1e-12, pure-Gaussian limit) survives;
+  // only a peak whose EFFECTIVE FWHM the data cannot resolve gets fixed.
+  // 与图上锚点相同的有效 FWHM 守卫（paramGuard.ts）：Voigt 合法的近零次级键
+  // （γ=1e-12，纯高斯极限）原样保留；只有有效峰宽超出数据可分辨范围才修正。
   let next = v
+  let fwhmFixed = false
   const xs = sp.x.value
   const ys = sp.y.value
   const ctx = xs && ys ? guardContextFrom(xs, ys) : null
   if (ctx && widthKeysOfSpec(p).includes(key)) {
-    // Repair with the SAME data-driven policy the fit request uses, so the
-    // value shown here is the value that will be fitted (a floor-only clamp
-    // would still leave a barely-visible peak that cannot recover).
-    // 用与拟合请求完全相同的数据驱动策略修正，保证这里显示的值就能被拟合
-    // （只做下限钳制仍会留下几乎不可见、无法恢复的峰）。
     const seed = xs && ys ? estimateLocalWidth(xs, ys, p.p['a1'] ?? ctx.xMid) : null
     const probe = { ...p, p: { ...p.p, [key]: next } }
-    repairPeakParams(probe, ctx, Number.isFinite(seed as number) ? (seed as number) : null)
+    const fixes = repairPeakParams(probe, ctx, Number.isFinite(seed as number) ? (seed as number) : null)
     next = probe.p[key]
-    // Tell the user when their typed width was replaced: silently changing an
-    // input is worse than refusing it (the reported symptom started exactly
-    // with a width the data cannot resolve). / 输入被替换时明确告知：静默改值
-    // 比拒绝更糟（本缺陷正是从“数据无法分辨的宽度”开始的）。
-    if (next !== v) {
+    fwhmFixed = fixes.some((f) => f.via === 'fwhm')
+    // Live edits stay silent; the final commit toasts only when the effective
+    // FWHM was actually corrected — a floor-only clamp (0 → 1e-12 pure-limit
+    // shape) is legal and quiet. / 实时编辑静默；最终提交只有有效 FWHM 确实被
+    // 修正才提示——仅钳到注册表下限（0→1e-12 纯极限形状）合法且不提示。
+    if (!live && fwhmFixed) {
       pushToast('warn', `宽度 ${fmtSig(v, 4)} 超出数据可分辨范围，已修正为 ${fmtSig(next, 4)}`)
     }
   }
   const before = p.p[key]
   setParam(p, key, next)
-  pushCommand({
-    label: '峰参数',
-    undo: () => setParam(p, key, before),
-    redo: () => setParam(p, key, next),
-  })
+  if (live) {
+    mergeParamEdit(p.id, key, before, next)
+  } else if (isOpenParamBurst(p.id, key)) {
+    // Final commit of a live burst: fold the last value in, settle to ONE undo.
+    // 实时爆发的最终提交：并入最后一个值，结算为一条撤销记录。
+    mergeParamEdit(p.id, key, before, next)
+    settleParamEdit()
+  } else if (next !== before) {
+    pushCommand({
+      label: '峰参数',
+      undo: () => setParam(p, key, before),
+      redo: () => setParam(p, key, next),
+    })
+  }
+}
+/** Enter / blur on a param row: settle the live-edit burst into one undo. */
+function onParamCommit(): void {
+  settleParamEdit()
 }
 </script>
 
@@ -194,21 +269,61 @@ function onParam(key: string, v: number): void {
       <span class="pt-help">
         <HelpTip
           :size="17"
-          text="手动：图上左键单击任意位置放峰（数据峰正上方也可以）。每个峰 3–4 个锚点：主锚（峰位/幅值）、左右半高锚（宽度；不对称峰左右独立）、25% 形状锚（4 参数峰）。单击主锚 = 选中并打开峰调整（不改变拟合）；右键主锚 = 峰调整；Alt+单击主锚 = 停用/启用该峰（Ctrl+Z 可撤销）；Alt+左键点数据点 = 排除该点。"
+          text="手动：图上左键单击任意位置放峰（数据峰正上方也可以）；所有新峰使用同一峰形与同一 FWHM。拟合 / 报告步：左键单击空白也可放峰，沿用此处的默认峰形与峰宽，放峰后自动补一轮拟合；Alt+单击数据点 = 排除。每个峰 3–4 个锚点：主锚（峰位/幅值）、左右半高锚（宽度；高斯/Voigt 等对称峰两侧同步，不对称峰左右独立）、25% 形状锚（4 参数峰）。单击主锚 = 选中并打开峰调整（不改变拟合）；Alt+单击主锚 = 停用/启用该峰（Ctrl+Z 可撤销）；图内右键 / 双击 = 复位视窗。"
         />
       </span>
     </div>
     <div class="content">
       <div class="autofit-card">
-        <div class="sec-label">一键 自动拟合（放峰 + 拟合）</div>
-        <label class="inline">
-          <span class="k">峰函数</span>
-          <select class="select" :value="pk.defaultFn.value" @change="onDefaultFn(($event.target as HTMLSelectElement).value)">
+        <div class="sec-label">新放峰的峰形</div>
+        <div class="shape-row">
+          <div class="seg grow" data-ai-id="curvefit:quick-shape">
+            <button
+              v-for="q in QUICK_FNS"
+              :key="q.id"
+              type="button"
+              :class="{ on: pk.defaultFn.value === q.id }"
+              :title="q.id === 'voigt' ? 'Voigt（默认）：高斯与洛伦兹卷积' : '高斯'"
+              @click="setQuickFn(q.id)"
+            >{{ q.label }}</button>
+          </div>
+          <select
+            class="select select-more"
+            :value="pk.defaultFn.value"
+            title="更多峰形"
+            aria-label="更多峰形"
+            @change="onDefaultFn(($event.target as HTMLSelectElement).value)"
+          >
             <optgroup v-for="g in FN_GROUPS" :key="g.family" :label="g.label">
               <option v-for="f in g.fns" :key="f.id" :value="f.id">{{ f.name }} — {{ f.label }}</option>
             </optgroup>
           </select>
+        </div>
+        <!-- 2026-11-25 用户要求：统一使用固定较窄半峰宽，解决同一区域越放越宽。 -->
+        <label class="inline">
+          <span class="k">放峰峰宽 FWHM</span>
+          <input
+            class="field num grow"
+            :value="placeFwhmText"
+            inputmode="decimal"
+            title="图上单击放峰时统一使用的半峰宽（x 单位）"
+            aria-label="放峰峰宽 FWHM"
+            data-ai-id="curvefit:place-fwhm"
+            @change="onPlaceFwhm"
+          />
+          <button
+            class="btn sm"
+            type="button"
+            title="恢复自动估计：取数据中显著峰半高宽的中位数 × 0.6（较窄）"
+            :disabled="pk.placeFwhmUser.value === null"
+            @click="resetPlaceFwhm"
+          >自动</button>
         </label>
+        <p class="hint">
+          所有手动放置的峰统一使用该 FWHM（{{ pk.placeFwhmUser.value === null ? '自动估计，较窄' : '已手动固定' }}），不再按点击处的数据估计，避免同一区域越放越宽；需要更宽的峰交给拟合或拖动半高锚。
+        </p>
+
+        <div class="sec-label">一键 自动拟合（放峰 + 拟合）</div>
         <div class="af-row">
           <label class="inline grow">
             <span class="k">方法</span>
@@ -240,6 +355,7 @@ function onParam(key: string, v: number): void {
           v-for="r in rows"
           :key="r.p.id"
           class="card"
+          :data-version="r.version"
           :class="{ sel: pk.selectedId.value === r.p.id, off: !r.p.enabled }"
           @click="selectPeak(r.p.id)"
         >
@@ -272,19 +388,24 @@ function onParam(key: string, v: number): void {
       </div>
       <div v-if="selectedPeak && selectedMeta" class="param-editor">
         <ParamRow
-          v-for="pm in selectedMeta.params"
-          :key="pm.key"
-          :label="pm.label"
-          :param-key="pm.key"
-          :model-value="selectedPeak.p[pm.key] ?? 0"
-          :locked="!!selectedPeak.locked[pm.key]"
-          :min="pm.min"
-          :max="pm.max"
+          v-for="row in selectedParams"
+          :key="row.pm.key"
+          :label="row.pm.label"
+          :param-key="row.pm.key"
+          :model-value="row.value"
+          :locked="row.locked"
+          :min="row.pm.min"
+          :max="row.pm.max"
           compact
-          @update:model-value="(v) => onParam(pm.key, v)"
-          @update:locked="(v) => onLock(selectedPeak!.id, pm.key, v)"
+          live
+          @update:model-value="(v) => onParam(row.pm.key, v)"
+          @update:live="(v) => onParam(row.pm.key, v, true)"
+          @edit-commit="onParamCommit"
+          @update:locked="(v) => onLock(selectedPeak!.id, row.pm.key, v)"
         />
       </div>
+      <!-- 2026-11-25 实时调参提示。 -->
+      <p v-if="selectedPeak && selectedMeta" class="hint live-hint">输入即生效；↑/↓ 微调 1%（Shift ×10，Alt ÷10）</p>
 
       <div v-if="pk.list.value.some((p) => Object.keys(p.locked).length > 0)" class="locks">
         <div v-for="p in pk.list.value.filter((q) => Object.keys(q.locked).length > 0)" :key="p.id" class="lockrow">
@@ -344,6 +465,36 @@ function onParam(key: string, v: number): void {
 .autofit-btn {
   justify-content: center;
 }
+/* Shape switch + "more shapes" select (2026-11-25). / 峰形一键切换 + 更多峰形。 */
+.shape-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 8px;
+}
+.shape-row .grow {
+  flex: 1;
+  min-width: 0;
+}
+.shape-row .seg {
+  display: flex;
+  width: auto;
+  height: 26px;
+}
+.shape-row .seg button {
+  flex: 1;
+  height: 24px;
+}
+.select-more {
+  width: 128px;
+  flex: none;
+  font-size: var(--fs-small);
+}
+.inline .field.grow {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
 .content {
   padding: 2px 12px 12px;
 }
@@ -367,6 +518,12 @@ function onParam(key: string, v: number): void {
   background: var(--bg-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+/* 实时调参提示行（2026-11-25）。 */
+.live-hint {
+  margin: -2px 0 6px;
+  font-size: var(--fs-small);
+  color: var(--text-3);
 }
 .inline .select {
   flex: 1;

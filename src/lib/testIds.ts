@@ -242,6 +242,38 @@ export const testIds = {
   remotePickerNotice: 'remote-picker-notice',
   remotePickerConfirm: 'remote-picker-confirm',
   remoteDataServerSelect: 'remote-data-server-select',
+  // 远端目录记忆 / remembered last directory controls
+  remotePickerGoRoot: 'remote-picker-go-root',
+  remotePickerGoHome: 'remote-picker-go-home',
+  remotePickerPathNotice: 'remote-picker-path-notice',
+  // 严格单文件模式状态 / strict single-file mode status
+  remotePickerSingleStatus: 'remote-picker-single-status',
+
+  // 背景扣除透过率浮窗 / background-subtraction transmission popover
+  bgTransPopoverTrigger: 'bg-trans-popover-trigger',
+  bgTransPopover: 'bg-trans-popover',
+  bgTransRowCheck: 'bg-trans-row-check',
+  bgTransRowSelect: 'bg-trans-row-select',
+  bgTransRowManual: 'bg-trans-row-manual',
+  bgTransApply: 'bg-trans-apply',
+  bgTransCount: 'bg-trans-count',
+  // 浮窗新增元素 / new elements inside the popover
+  bgTransLogFile: 'bg-trans-log-file',
+  bgTransFormat: 'bg-trans-format',
+  bgTransCounter: 'bg-trans-counter',
+  bgTransRefPosition: 'bg-trans-ref-position',
+  bgTransAutofill: 'bg-trans-autofill',
+  bgTransSummary: 'bg-trans-summary',
+  // 电离室匹配浮窗 / ionchamber matching popover
+  bgIonPopoverTrigger: 'bg-ion-popover-trigger',
+  bgIonPopover: 'bg-ion-popover',
+  bgIonMatchBtn: 'bg-ion-match-btn',
+  bgIonResultTable: 'bg-ion-result-table',
+  // 逐文件透过率浮窗 / per-file transmission popover
+  bgPerFilePopoverTrigger: 'bg-per-file-popover-trigger',
+  bgPerFilePopover: 'bg-per-file-popover',
+  bgPerFileInput: 'bg-per-file-input',
+  bgPerFileDone: 'bg-per-file-done',
 
   // Lossless compression wizard (v0.5.0) / 数据无损压缩向导（v0.5.0）
   compressPage: 'compress-page',
@@ -262,6 +294,7 @@ export const testIds = {
   compressTable: 'compress-table',
   compressFailures: 'compress-failures',
   compressOpenFolder: 'compress-open-folder',
+  compressEdfCount: 'compress-edf-count',
 
   // Server data picker (admin-opened folders, web mode) / 服务器数据选择（管理员开放目录，web 模式）
   serverPickerButton: 'server-picker-button',

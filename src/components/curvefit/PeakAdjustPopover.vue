@@ -17,6 +17,7 @@ import { FN_GROUPS } from '@/lib/curvefit/stores/peaks'
 import { useSpectrum } from '@/lib/curvefit/stores/spectrum'
 import { estimateLocalWidth } from '@/lib/fitEngine'
 import { guardContextFrom, repairPeakParams, widthKeysOfSpec } from '@/lib/curvefit/utils/paramGuard'
+import { isOpenParamBurst, mergeParamEdit, settleParamEdit } from '@/lib/curvefit/utils/liveParamEdit'
 
 const ui = useUi()
 const pk = usePeaks()
@@ -80,36 +81,51 @@ function onFnChange(id: string): void {
   })
 }
 
-function onParam(key: string, v: number): void {
+/**
+ * Parameter edit entry (2026-11-25, live editing) — same effective-FWHM guard
+ * and merged-undo burst as PeaksPanel.onParam: live edits stay silent, the
+ * final commit toasts only when the effective FWHM was really corrected.
+ * 参数编辑入口（实时编辑）——与放峰面板一致的有效 FWHM 守卫与合并撤销：
+ * 实时编辑静默，最终提交只有有效峰宽确实被修正才提示。
+ */
+function onParam(key: string, v: number, live = false): void {
   const p = peak.value
   if (!p) return
   if (!Number.isFinite(v)) return
-  // Same data-resolvable width floor as the chart anchors / PeaksPanel
-  // (see utils/paramGuard.ts): a degenerate width can never be fitted again.
-  // 与图上锚点 / 放峰面板相同的数据可分辨宽度下限（见 utils/paramGuard.ts）：
-  // 退化宽度会让该峰此后再也无法拟合。
   let next = v
+  let fwhmFixed = false
   const xs = sp.x.value
   const ys = sp.y.value
   const ctx = xs && ys ? guardContextFrom(xs, ys) : null
   if (ctx && widthKeysOfSpec(p).includes(key)) {
     const seed = xs && ys ? estimateLocalWidth(xs, ys, p.p['a1'] ?? ctx.xMid) : null
     const probe = { ...p, p: { ...p.p, [key]: next } }
-    repairPeakParams(probe, ctx, Number.isFinite(seed as number) ? (seed as number) : null)
+    const fixes = repairPeakParams(probe, ctx, Number.isFinite(seed as number) ? (seed as number) : null)
     next = probe.p[key]
-    // Same feedback as the peaks panel: never change a typed value silently.
-    // 与放峰面板一致：绝不静默改变用户输入。
-    if (next !== v) {
+    fwhmFixed = fixes.some((f) => f.via === 'fwhm')
+    if (!live && fwhmFixed) {
       pushToast('warn', `宽度 ${String(Number(v.toPrecision(4)))} 超出数据可分辨范围，已修正为 ${String(Number(next.toPrecision(4)))}`)
     }
   }
   const beforeV = p.p[key]
   setParam(p, key, next)
-  pushCommand({
-    label: '峰参数',
-    undo: () => setParam(p, key, beforeV),
-    redo: () => setParam(p, key, next),
-  })
+  if (live) {
+    mergeParamEdit(p.id, key, beforeV, next)
+  } else if (isOpenParamBurst(p.id, key)) {
+    mergeParamEdit(p.id, key, beforeV, next)
+    settleParamEdit()
+  } else if (next !== beforeV) {
+    pushCommand({
+      label: '峰参数',
+      undo: () => setParam(p, key, beforeV),
+      redo: () => setParam(p, key, next),
+    })
+  }
+}
+
+/** Enter / blur on a param row: settle the live-edit burst into one undo. */
+function onParamCommit(): void {
+  settleParamEdit()
 }
 
 function onLock(key: string, v: boolean): void {
@@ -181,10 +197,15 @@ function onDelete(): void {
           :min="pm.min"
           :max="pm.max"
           compact
+          live
           @update:model-value="(v) => onParam(pm.key, v)"
+          @update:live="(v) => onParam(pm.key, v, true)"
+          @edit-commit="onParamCommit"
           @update:locked="(v) => onLock(pm.key, v)"
         />
       </div>
+      <!-- 2026-11-25 实时调参提示。 -->
+      <p class="hint live-hint">输入即生效；↑/↓ 微调 1%（Shift ×10，Alt ÷10）</p>
 
       <footer class="foot">
         <button class="btn sm" title="还原开窗时的参数" @click="onReset">
@@ -256,6 +277,12 @@ function onDelete(): void {
   padding: 6px 12px 2px;
   max-height: 200px;
   overflow: auto;
+}
+/* 实时调参提示行（2026-11-25）。 */
+.live-hint {
+  margin: 2px 12px 4px;
+  font-size: 10px;
+  color: var(--text-3);
 }
 .foot {
   display: flex;

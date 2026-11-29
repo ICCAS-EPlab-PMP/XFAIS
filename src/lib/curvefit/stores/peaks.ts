@@ -10,7 +10,6 @@ import {
   BASELINE_FNS,
   BASELINE_FN_MAP,
   DEFAULT_BASELINE_FN,
-  DEFAULT_PEAK_FN,
   FAMILY_LABELS,
   PEAK_FNS,
   PEAK_FN_MAP,
@@ -20,6 +19,7 @@ import {
 } from '@/lib/pwcore/shared/registry'
 import { paletteColor } from '../utils/palette'
 import { measurePeakGeometry } from '../core-bridge/engine'
+import { estimateNarrowFwhm, paramsForPlacedPeak } from '../utils/placeWidth'
 
 // ---------------------------------------------------------------------
 // peaks
@@ -27,7 +27,65 @@ import { measurePeakGeometry } from '../core-bridge/engine'
 
 const list = ref<PeakSpec[]>([])
 const selectedId = ref<string | null>(null)
-const defaultFn = ref<PeakFnId>(DEFAULT_PEAK_FN)
+
+/**
+ * Shape new peaks are created with. Voigt by default since 2026-11-25
+ * (user request: 「一般放峰都默认VOIGT峰型，用户可以点切换为高斯」) — it was the
+ * registry's GAUSS. The 放峰 panel carries a one-click Voigt / Gaussian
+ * switch next to the full function list.
+ * 新建峰使用的峰形。2026-11-25 起默认 Voigt（用户要求；此前为注册表默认的高斯），
+ * 放峰面板在完整峰形列表旁提供 Voigt / 高斯一键切换。
+ */
+const defaultFn = ref<PeakFnId>('voigt')
+
+/**
+ * FWHM (x units) every MANUALLY placed peak starts with.
+ * `placeFwhmUser` is the value pinned in the 放峰 panel (null = automatic);
+ * `placeFwhmAuto` is re-derived from each data table (utils/placeWidth.ts).
+ * 手动放峰统一使用的 FWHM（x 单位）：placeFwhmUser 为放峰面板里固定的值
+ * （null = 自动），placeFwhmAuto 随每份数据重新估计（utils/placeWidth.ts）。
+ */
+const placeFwhmUser = ref<number | null>(null)
+const placeFwhmAuto = ref<number | null>(null)
+
+/** FWHM a click-placed peak gets right now (null only before any data). */
+export function effectivePlaceFwhm(): number | null {
+  const u = placeFwhmUser.value
+  if (typeof u === 'number' && Number.isFinite(u) && u > 0) return u
+  return placeFwhmAuto.value
+}
+
+/** Pin the placement FWHM (x units); null returns to the data-derived value. */
+export function setPlaceFwhm(v: number | null): void {
+  placeFwhmUser.value = typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null
+}
+
+/** Re-derive the automatic placement FWHM for a newly adopted data table. */
+export function resetPlacementForData(x: ArrayLike<number> | null, y: ArrayLike<number> | null): void {
+  placeFwhmAuto.value = x && y ? estimateNarrowFwhm(x, y) : null
+}
+
+/**
+ * Place a peak by hand: centre cx, height cy, the common FWHM converted
+ * into the function's own width parameters (utils/placeWidth.ts).
+ * Auto-detection keeps `createPeak`, whose width argument is already in the
+ * function's units.
+ */
+export function placePeakWithFwhm(fn: PeakFnId, cx: number, cy: number, fwhm: number | null): PeakSpec {
+  bumpEdit()
+  const spec: PeakSpec = {
+    id: newId(),
+    fn,
+    p: paramsForPlacedPeak(fn, cx, cy, fwhm),
+    locked: {},
+    enabled: true,
+    color: paletteColor(colorSeq++),
+  }
+  list.value.push(spec)
+  structureVersion.value++
+  curvesVersion.value++
+  return spec
+}
 
 /** Series-list level changes (add/remove peak, fn change, enable toggle). */
 const structureVersion = ref(0)
@@ -328,6 +386,12 @@ export function usePeaks() {
     list,
     selectedId,
     defaultFn,
+    placeFwhmUser,
+    placeFwhmAuto,
+    effectivePlaceFwhm,
+    setPlaceFwhm,
+    resetPlacementForData,
+    placePeakWithFwhm,
     baseline,
     structureVersion,
     curvesVersion,

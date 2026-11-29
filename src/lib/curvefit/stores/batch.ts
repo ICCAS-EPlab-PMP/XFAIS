@@ -1,22 +1,30 @@
 /**
- * Batch fitting store (v0.3.4, 2026-10-22 user request): fit the FIRST curve
- * interactively, then reuse the current peak list / baseline / data window as
- * the TEMPLATE for every remaining imported curve — sequential fits in the
- * shared fit worker, batch report + CSV export.
- * 批量拟合（2026-10-22 用户要求）：先交互拟合好一条曲线，再以当前峰列表/
- * 基线/数据窗口为模板，逐条拟合其余导入的曲线——顺序在拟合 Worker 中执行，
- * 汇总报告 + CSV 导出。
+ * Batch fitting store (v0.3.4, 2026-10-22 user request; reworked 2026-11-25):
+ * fit the FIRST curve interactively (the 基准 / reference), then fit every
+ * other imported curve from it — sequential fits in the fit worker, batch
+ * report + CSV export. It is the 「以当前为基准批量拟合」 step.
+ * 批量拟合：先交互拟合好第一条曲线（基准），再以它为准逐条拟合其余导入的
+ * 曲线——顺序在拟合 Worker 中执行，汇总报告 + CSV 导出；即右侧「以当前为基准
+ * 批量拟合」步骤。
  *
- * Template semantics (the user's words, implemented literally):
- *   - 峰位（x 轴位置）为后续数据的主要初猜，可小范围移动 —— a1 软约束限制在
- *     ±centerPct%（默认 5%，可调，设 0 即完全锁定中心）；
- *   - y（峰高）用后续曲线自身的数据做初猜（中心处数据值 − 模板基线），但不设
- *     重要影响 —— a0 软约束关闭，幅值完全自由收敛；
- *   - 背景与数据范围设置同第一条 —— 同一基线函数与系数种子（随拟合精修）、
- *     同一 x 窗口（模板掩膜的首末包含点）、同 maxIter/convDigits/robust/
- *     fitExtent。批量曲线不做平滑/扣底等数据步预处理，按原始数据拟合。
+ * Two modes (the user's words, 2026-11-25):
+ *  fixedCenter 「以当前为基准，固定峰x位置，批量优化」 — every peak center is
+ *      LOCKED on the reference position (the panel states it: 该模式固定峰位置);
+ *      height / width / shape and the baseline are refined. Advanced option:
+ *      allow ±centerPct % drift (0 = strictly fixed).
+ *  free        「同峰数 · 自由拟合」 — the reference fit is the starting point,
+ *      the peak COUNT is fixed, everything else is free (no soft boxes).
+ * Shared: height seeded from each curve's own data; the reference baseline
+ * function + coefficient seeds, the reference data window (first..last
+ * included point of its mask) and its maxIter/convDigits/robust/fitExtent.
+ * Batch curves are fitted raw (no smoothing / baseline subtraction).
+ * 两种模式：① 峰位固定·批量优化——峰中心锁定在基准位置（面板明确提示「该模式
+ * 固定峰位置」），只优化峰高/峰宽/形状与基线；高级选项可允许 ±centerPct% 微调
+ * （0 = 严格固定）。② 同峰数·自由拟合——以当前拟合结果为初值、峰数不变，其余
+ * 全自由（关闭全部软约束）。两模式共用：峰高以各曲线自身数据为初猜；基线函数与
+ * 系数种子、数据窗口、迭代/收敛/稳健/抽稀设置同基准曲线。批量曲线按原始数据拟合。
  */
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref, shallowRef } from 'vue'
 import type {
   BaselineSpec,
   FitOptions,
@@ -24,6 +32,7 @@ import type {
   FitRequest,
   FitResult,
   ParamValues,
+  ParsedData,
   PeakSpec,
 } from '@/lib/pwcore/shared/types'
 import { PEAK_FN_MAP } from '@/lib/pwcore/shared/registry'
@@ -32,13 +41,14 @@ import { platform } from '../platform/platform'
 import { parseData, evalBaseline } from '../core-bridge/engine'
 import { parseIntegrationTable, parseXYBlocks, type ParsedCurve } from '../utils/csvImport'
 import { useSpectrum } from './spectrum'
-import { usePeaks } from './peaks'
+import { usePeaks, type ModelSnapshot } from './peaks'
 import { useFit, applyExternalResult } from './fit'
 import { adoptParsedData } from './session'
-import { useUi } from './ui'
+import { useUi, type StepId } from './ui'
 import { pushToast } from './toast'
 import { crysRoles, kbAssign } from '../utils/analysis'
 import { nearestIdxByX } from '../utils/lod'
+import { fmtSig } from '../utils/format'
 import { peakValue } from '@/lib/pwcore/core/models'
 
 // ---------------------------------------------------------------------------
@@ -64,6 +74,8 @@ export interface BatchPeakRow {
   fnName: string
   center: number
   centerErr: number
+  /** True when the run held this center fixed (mode fixedCenter, no drift). */
+  centerFixed: boolean
   height: number
   heightErr: number
   fwhm: number
@@ -76,6 +88,13 @@ export interface BatchFileResult {
   name: string
   status: 'pending' | 'running' | 'done' | 'failed'
   error?: string
+  /** Mode this curve was fitted with (last run). */
+  mode?: BatchMode
+  /** Baseline handling of the last run: 'fixed' = the reference's function +
+   * coefficients, LOCKED (nothing fitted); 'refine' = seeded from the
+   * reference, refined per curve. / 该曲线最近一次运行的基线处理：fixed =
+   * 与基准相同（函数与系数锁定，不拟合）；refine = 以基准为种子逐条精修。 */
+  baselineMode?: BatchBaselineMode
   r2?: number
   r2Adj?: number
   iterations?: number
@@ -108,16 +127,101 @@ const results = ref<BatchFileResult[] | null>(null)
 const running = ref(false)
 const progress = reactive({ done: 0, total: 0, current: '' })
 
+/**
+ * B1 (2026-11-25 user request: 「批量拟合注意数值，不能出现负的吧」): format a
+ * quantity that is ≥ 0 BY DEFINITION — peak height, area, FWHM, standard
+ * errors. Tiny negative LM drift is clamped to 0 (also kills "-0"), and a
+ * non-finite value renders as the dash (display) / empty cell (CSV). Peak
+ * centers and R² can legitimately be negative and never go through here.
+ * 按定义非负的量的展示/CSV 格式化：非有限值 → 「—」（CSV 留空），负值钳为 0；
+ * 峰位与 R² 可为负，不走此函数。
+ */
+export function fmtNonNeg(v: number, sig: number, empty = '—'): string {
+  if (!Number.isFinite(v)) return empty
+  return fmtSig(v < 0 ? 0 : v, sig)
+}
+
+export type BatchMode = 'fixedCenter' | 'free'
+
+/**
+ * Baseline handling for the batch (2026-11-25 user request: 「基线要设置和
+ * 参考基线一样」): 'fixed' keeps the reference's baseline function AND its
+ * fitted coefficients verbatim — every baseline parameter is LOCKED so the
+ * engine holds it out of the fit entirely. 'refine' is the previous
+ * behaviour: the reference's function + seed coefficients, its own lock
+ * flags, refined per curve.
+ * 基线处理：fixed = 与基准相同（函数与系数沿用基准并全部锁定，不再拟合）；
+ * refine = 按各曲线精修（函数与种子同基准、沿用基准自己的锁定标志）。
+ */
+export type BatchBaselineMode = 'fixed' | 'refine'
+
+/**
+ * The two batch modes, as presented in the 批量拟合 panel.
+ * 「峰位固定」是用户点名的模式一（并在面板里明确提示「该模式固定峰位置」）；
+ * 模式二的原话是「自由基准模式（想一个更好的名字）…固定峰数量，自由拟合」，
+ * 这里叫「同峰数 · 自由拟合」。
+ */
+export const BATCH_MODES: {
+  id: BatchMode
+  name: string
+  detail: string
+}[] = [
+  {
+    id: 'fixedCenter',
+    name: '峰位固定 · 批量优化',
+    detail: '以当前为基准：每条曲线的峰 x 位置固定不动，只优化峰高、峰宽、形状与基线。',
+  },
+  {
+    id: 'free',
+    name: '同峰数 · 自由拟合',
+    detail: '以当前拟合结果为初值、峰数量不变，峰位 / 峰高 / 峰宽 / 形状全部自由收敛。',
+  },
+]
+
 /** Batch options (view preferences — deliberately not reset per run). /
  *  批量选项（视图偏好，不随运行重置）。 */
 export const batchOpts = reactive({
-  /** Soft-constraint box for peak centers, ±% of each center. 0 = free. /
-   *  峰位软约束（各峰 ±%，0 = 不限制）。 */
-  centerPct: 5,
+  mode: 'fixedCenter' as BatchMode,
+  /** Baseline handling: 'fixed' (default, 与基准相同) keeps the reference's
+   *  baseline coefficients locked; 'refine' fits them per curve. /
+   *  基线处理：'fixed'（默认，与基准相同，系数锁定不拟合）；'refine' 按各曲线精修。 */
+  baselineMode: 'fixed' as BatchBaselineMode,
+  /** Mode fixedCenter, advanced: soft drift box for peak centers, ±% of each
+   *  center. 0 (default) = centers LOCKED. /
+   *  模式一高级选项：峰位微调软约束（各峰 ±%）；0（默认）= 峰位锁定。 */
+  centerPct: 0,
   /** Keep per-file curves in memory for the combined data+fit export. /
    *  保留每条曲线用于合并导出。 */
   keepCurves: true,
 })
+
+// ---------------------------------------------------------------------------
+// View a batch curve / return to the reference (2026-11-25)
+// ---------------------------------------------------------------------------
+
+/**
+ * The reference session, parked while a batch curve is on the bench.
+ * Clicking a thumbnail used to REPLACE the session with that curve — the
+ * reference's own data, fit and curves were gone for good (it is not part of
+ * the queue). Now they are snapshotted and restored by returnToReference.
+ * 基准会话快照：点击缩略图查看批量曲线时暂存。此前查看会直接替换会话——基准曲线
+ * 自身的数据、拟合与曲线就此丢失（它不在队列里）；现在可原样返回。
+ */
+interface RefSession {
+  parsed: ParsedData
+  source: string
+  model: ModelSnapshot
+  result: FitResult | null
+  step: StepId
+  editTick: number
+}
+
+const refSession = shallowRef<RefSession | null>(null)
+/** Batch curve currently on the bench; null = the reference curve is shown. /
+ *  工作台当前显示的批量曲线；null = 显示的是基准曲线。 */
+const viewingId = ref<string | null>(null)
+/** Title of the parked reference (the bench shows a batch curve meanwhile). */
+export const refTitle = computed(() => refSession.value?.parsed.title ?? null)
 
 let cancelRequested = false
 let entrySeq = 0
@@ -223,6 +327,8 @@ export async function addBatchFiles(): Promise<number> {
 }
 
 export function removeEntry(id: string): void {
+  // Removing the curve that is on the bench: put the reference back first.
+  if (viewingId.value === id) returnToReference()
   const i = entries.value.findIndex((e) => e.id === id)
   if (i >= 0) entries.value.splice(i, 1)
   // The result row of a removed curve must not linger in the strip/report.
@@ -231,6 +337,7 @@ export function removeEntry(id: string): void {
 }
 
 export function clearBatchQueue(): void {
+  if (viewingId.value !== null) returnToReference()
   entries.value = []
   results.value = null
 }
@@ -300,7 +407,7 @@ export async function importMultiple(): Promise<number> {
     pushToast(
       'success',
       `批量模式：已加入 ${queued} 条曲线${failed > 0 ? `（${failed} 个文件解析失败）` : ''}。底部曲线条可点击切换参考曲线；` +
-        '工具栏「批量拟合」以当前曲线为模板运行',
+        '右侧「批量拟合」步骤以当前曲线为基准运行',
     )
   } else if (failed > 0) {
     pushToast('warn', `已载入 1 条曲线；其余 ${failed} 个文件解析失败`)
@@ -310,13 +417,18 @@ export async function importMultiple(): Promise<number> {
 
 /**
  * Switch the workbench to ONE batch curve (2026-10-23: 「下方数据处理由用户
- * 来选择以哪一条来参考」「批量拟合后也可以点击某一条来观看效果」). Loads
- * the curve's data (with its effective batch mask), restores its fitted model
- * and — when curves were kept — its curves/stats without refitting. Polymer
- * analysis assignments are preserved across the switch (peak ids are the
- * template's). / 切换工作台到某条批量曲线：载入数据（含批量有效掩膜）、
- * 恢复拟合模型；保留曲线时连曲线与统计一并恢复（免重拟合）。聚合物分析
- * 指派跨曲线保留（峰 id 即模板 id）。
+ * 来选择以哪一条来参考」「批量拟合后也可以点击某一条来观看效果」; 2026-11-25:
+ * thumbnails in the 批量拟合 panel). Loads the curve's data (with its
+ * effective batch mask), restores its fitted model and — when curves were
+ * kept — its curves/stats without refitting. Polymer analysis assignments
+ * are preserved across the switch (peak ids are the reference's).
+ * The reference session is parked first (see RefSession) so the bench can
+ * go back to it. Started from the 批量拟合 step, the step is kept so the
+ * thumbnail grid stays available for hopping between curves.
+ * 切换工作台到某条批量曲线：载入数据（含批量有效掩膜）、恢复拟合模型；保留曲线
+ * 时连曲线与统计一并恢复（免重拟合）。聚合物分析指派跨曲线保留（峰 id 即基准
+ * 峰 id）。基准会话先暂存（见 RefSession）以便返回；若是从「批量拟合」步骤发起，
+ * 则停留在该步骤，缩略图网格保持可用，便于在曲线间切换查看。
  */
 export function loadCurveIntoSession(id: string): void {
   if (running.value) {
@@ -325,6 +437,35 @@ export function loadCurveIntoSession(id: string): void {
   }
   const entry = entries.value.find((e) => e.id === id)
   if (!entry) return
+  if (viewingId.value === id) return
+  const ui = useUi()
+  if (viewingId.value === null) {
+    const sp = useSpectrum()
+    const pk = usePeaks()
+    const fit = useFit()
+    const x = sp.x.value
+    const y = sp.y.value
+    if (!x || !y) {
+      pushToast('warn', '没有基准曲线：请先导入并拟合第一条曲线')
+      return
+    }
+    const m = sp.mask.value
+    refSession.value = {
+      parsed: {
+        title: sp.meta.title,
+        x,
+        y,
+        w: sp.w.value,
+        mask: m ? m.slice() : new Uint8Array(x.length).fill(1),
+      },
+      source: sp.meta.source,
+      model: pk.exportSnapshot(),
+      result: fit.lastResult.value,
+      step: ui.step.value,
+      editTick: pk.editTick.value,
+    }
+  }
+  const keepStep = ui.step.value === 'batch'
   const res = results.value?.find((r) => r.id === id)
   const effMask = res?.curves ? res.curves.mask : entry.mask
   // adoptParsedData performs a full session reset INCLUDING the analysis
@@ -344,17 +485,38 @@ export function loadCurveIntoSession(id: string): void {
   const pk = usePeaks()
   if (res?.model) {
     pk.importSnapshot({ peaks: res.model.peaks, baseline: res.model.baseline, selectedId: null })
-    if (res.outcome) {
-      applyExternalResult(res.outcome)
-      useUi().step.value = 'report'
-    } else {
-      useUi().step.value = 'peaks'
-    }
+    if (res.outcome) applyExternalResult(res.outcome)
+    if (!keepStep) ui.step.value = res.outcome ? 'report' : 'peaks'
   }
+  // adoptParsedData routes to the 基线 step; from the 批量拟合 step stay
+  // there so the thumbnail grid remains available for hopping between curves.
+  if (keepStep) ui.step.value = 'batch'
+  viewingId.value = id
   pushToast(
     'success',
-    `已切换到 ${entry.name}${res?.status === 'done' ? '（含批量拟合结果）' : ''}`,
+    `正在查看 ${entry.name}${res?.status === 'done' ? '（含批量拟合结果）' : ''} · 返回基准后此曲线上的修改不保留`,
   )
+}
+
+/**
+ * Put the reference curve back on the bench, exactly as it was parked.
+ * Edits made on the viewed batch curve are NOT kept (the toast on view says
+ * so); its batch result is untouched.
+ */
+export function returnToReference(): void {
+  const s = refSession.value
+  viewingId.value = null
+  refSession.value = null
+  if (!s) return
+  const savedRoles = { ...crysRoles }
+  const savedKb = { ...kbAssign }
+  adoptParsedData(s.parsed, s.source)
+  for (const k of Object.keys(savedRoles)) crysRoles[k] = savedRoles[k]
+  Object.assign(kbAssign, savedKb)
+  usePeaks().importSnapshot(s.model)
+  if (s.result) useFit().applyExternalResult(s.result)
+  useUi().step.value = s.step
+  pushToast('success', `已返回基准曲线 ${s.parsed.title}`)
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +542,9 @@ function plainOptions(o: FitOptions): FitOptions {
     fitExtent: o.fitExtent,
     xMin: o.xMin,
     xMax: o.xMax,
+    // B1: field-by-field copy must not drop the non-negative-amplitude flag.
+    // 逐字段拷贝不得丢掉峰高非负标志。
+    nonNegativeAmplitude: o.nonNegativeAmplitude === true,
     constraints: {
       a0: { enabled: o.constraints.a0.enabled, pct: o.constraints.a0.pct },
       a1: { enabled: o.constraints.a1.enabled, pct: o.constraints.a1.pct },
@@ -487,17 +652,41 @@ function buildEntryRequest(
     }
   }
   const opts = tpl.options
+  const mode = batchOpts.mode
+  // Mode fixedCenter: every center is LOCKED on the reference position (the
+  // engine holds locked parameters out of the parameter vector entirely).
+  // The advanced ±centerPct % option turns the lock into a soft drift box.
+  const lockCenters = mode === 'fixedCenter' && !(batchOpts.centerPct > 0)
+  // B2 (2026-11-25 user request: 「基线要设置和参考基线一样」): 'fixed' keeps
+  // the reference's baseline VERBATIM — every baseline parameter key is
+  // locked, so the engine holds them out of the fit and outcome.baselineP
+  // comes back exactly as captured. 'refine' = the previous behaviour (the
+  // reference's own lock flags, refined per curve). tpl.baseline.p already
+  // holds the reference's POST-FIT coefficients (the peaks store syncs them).
+  // fixed 模式：基线函数与系数逐字沿用基准，全部参数键加锁——引擎把它们挡在
+  // 参数向量外，返回的 baselineP 即捕获值；refine 模式：沿用基准自己的锁定
+  // 标志、按各曲线精修（原行为）。tpl.baseline.p 已是基准拟合后的系数。
+  const lockBaseline = batchOpts.baselineMode === 'fixed' && tpl.baseline.enabled
+  const blLocked = { ...tpl.baseline.locked }
+  if (lockBaseline) {
+    for (const key of Object.keys(tpl.baseline.p)) blLocked[key] = true
+  }
+  const free = (pct: number): { enabled: boolean; pct: number } => ({ enabled: false, pct })
   const req: FitRequest = {
     jobId,
     x: entry.x,
     y: entry.y,
     w: entry.w ?? undefined,
     mask,
-    peaks: tpl.peaks.map((tp) => seedPeakForEntry(tp, entry, tpl)),
+    peaks: tpl.peaks.map((tp) => {
+      const qp = seedPeakForEntry(tp, entry, tpl)
+      if (lockCenters) qp.locked = { ...qp.locked, a1: true }
+      return qp
+    }),
     baseline: {
       fn: tpl.baseline.fn,
       p: { ...tpl.baseline.p },
-      locked: { ...tpl.baseline.locked },
+      locked: blLocked,
       enabled: tpl.baseline.enabled,
     },
     options: {
@@ -507,14 +696,23 @@ function buildEntryRequest(
       fitExtent: opts.fitExtent,
       xMin: opts.xMin,
       xMax: opts.xMax,
+      // B1 (2026-11-25 user request): batch peaks must never fold over into
+      // negative heights — a peak absent (or a weak inverted dip) in some
+      // curve gets a hard a0 ≥ 0 bound instead of a negative amplitude.
+      // 批量峰高不得出现负值：缺失峰/弱倒峰用 a0 ≥ 0 硬下界兜底。
+      nonNegativeAmplitude: true,
       constraints: {
-        // 幅值自由（y 不设重要影响）；峰位限 ±centerPct% 小范围移动；
-        // 宽度等沿用模板约束设置。
-        a0: { enabled: false, pct: 100 },
-        a1: { enabled: batchOpts.centerPct > 0, pct: batchOpts.centerPct },
-        a2: { ...opts.constraints.a2 },
-        a3: { ...opts.constraints.a3 },
-        a4: { ...opts.constraints.a4 },
+        // 幅值始终自由（峰高用各曲线自身数据做初猜）。
+        a0: free(100),
+        // 模式一：峰位锁定（或高级选项下的 ±centerPct% 软约束）；
+        // 模式二：峰位、峰宽、形状全部自由（关闭全部软约束）。
+        a1:
+          mode === 'fixedCenter'
+            ? { enabled: batchOpts.centerPct > 0, pct: Math.max(0, batchOpts.centerPct) }
+            : free(100),
+        a2: mode === 'fixedCenter' ? { ...opts.constraints.a2 } : free(100),
+        a3: mode === 'fixedCenter' ? { ...opts.constraints.a3 } : free(100),
+        a4: mode === 'fixedCenter' ? { ...opts.constraints.a4 } : free(100),
       },
     },
     stream: false,
@@ -547,11 +745,16 @@ export async function runBatch(): Promise<void> {
     pushToast('info', '交互拟合正在进行：请等它结束再开始批量拟合')
     return
   }
+  // While a batch curve is on the bench the session is NOT the reference —
+  // put the reference back, or it would be captured as its own template.
+  if (viewingId.value !== null) returnToReference()
   const tpl = captureTemplate()
   if (!tpl) {
-    pushToast('error', '模板捕获失败')
+    pushToast('error', '基准捕获失败')
     return
   }
+  const mode = batchOpts.mode
+  const tplById = new Map(tpl.peaks.map((p) => [p.id, p]))
 
   running.value = true
   cancelRequested = false
@@ -601,6 +804,8 @@ export async function runBatch(): Promise<void> {
       failCount++
     } else {
       res.status = 'done'
+      res.mode = mode
+      res.baselineMode = batchOpts.baselineMode
       okCount++
       res.r2 = outcome.stats.r2
       res.r2Adj = outcome.stats.r2Adj
@@ -613,6 +818,7 @@ export async function runBatch(): Promise<void> {
         fnName: PEAK_FN_MAP.get(r.fn)?.name ?? r.fn,
         center: r.center,
         centerErr: r.pErr.a1 ?? 0,
+        centerFixed: built.req.peaks[k]?.locked['a1'] === true,
         height: r.height,
         heightErr: r.pErr.a0 ?? 0,
         fwhm: r.fwhm,
@@ -631,17 +837,29 @@ export async function runBatch(): Promise<void> {
       }
       // Model snapshot for「点击查看」：template peak specs with the FITTED
       // params merged in (peak ids stay = template ids, so polymer-analysis
-      // assignments keep working across curves). / 供点击查看的模型快照：
-      // 模板峰代入拟合参数（id 保持模板 id，聚合物分析指派跨曲线有效）。
+      // assignments keep working across curves). Locks are the REFERENCE's
+      // own — the center lock a batch mode imposed belongs to that run, not
+      // to the model the user sees and may refit interactively. Same for the
+      // baseline: a baselineMode 'fixed' run locks every b-key, and those
+      // locks must not leak into the viewed/refittable model either.
+      // 供点击查看的模型快照：模板峰代入拟合参数（id 保持模板 id，聚合物分析指派
+      // 跨曲线有效）。锁定状态取基准自身的——批量模式施加的峰位锁定属于那次运行，
+      // 不属于用户看到并可能交互重拟合的模型；基线同理：fixed 模式批量加的全
+      // b 键锁定同样不得带进快照。
       const fitted = new Map(outcome.peaks.map((r) => [r.id, r]))
       res.model = {
         peaks: built.req.peaks.map((qp) => {
           const r = fitted.get(qp.id)
-          return r ? { ...qp, p: { ...qp.p, ...r.p } } : { ...qp, p: { ...qp.p } }
+          return {
+            ...qp,
+            p: r ? { ...qp.p, ...r.p } : { ...qp.p },
+            locked: { ...(tplById.get(qp.id)?.locked ?? {}) },
+          }
         }),
         baseline: {
           ...built.req.baseline,
           p: { ...built.req.baseline.p, ...outcome.baselineP },
+          locked: { ...tpl.baseline.locked },
         },
       }
     }
@@ -673,6 +891,7 @@ export function cancelBatch(): void {
 
 export function resetBatchState(): void {
   cancelBatch()
+  if (viewingId.value !== null) returnToReference()
   entries.value = []
   results.value = null
   running.value = false
@@ -684,8 +903,9 @@ export function resetBatchState(): void {
 export function useBatch() {
   return {
     entries, results, running, progress, batchOpts,
+    viewingId, refTitle,
     addBatchFiles, removeEntry, clearBatchQueue,
-    importMultiple, loadCurveIntoSession,
+    importMultiple, loadCurveIntoSession, returnToReference,
     runBatch, cancelBatch,
   }
 }

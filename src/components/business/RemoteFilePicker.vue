@@ -81,6 +81,7 @@
         <div class="rfp-status">
           <span class="rfp-mini-actions">
             <button
+              v-if="!singleFile"
               class="rfp-mini-btn"
               type="button"
               :disabled="cacheLoading || cacheEntries.length === 0"
@@ -97,6 +98,9 @@
             >
               {{ t('remoteData.picker.clearSelection') }}
             </button>
+            <span v-if="singleFile" :data-testid="testIds.remotePickerSingleStatus">
+              {{ t('remoteData.picker.singleFileHint') }}
+            </span>
           </span>
           <span>{{ t('remoteData.picker.selectedFiles', { count: cacheSelected.length }) }}</span>
         </div>
@@ -107,7 +111,7 @@
           <button
             class="rfp-btn rfp-btn-primary"
             type="button"
-            :disabled="cacheSelected.length === 0"
+            :disabled="!canConfirmCache"
             :data-testid="testIds.remotePickerCacheConfirm"
             @click="confirmCache"
           >
@@ -122,7 +126,7 @@
           <p v-if="connecting">{{ t('remoteData.connecting') }}</p>
           <template v-else-if="connectError">
             <p class="rfp-error">{{ connectError }}</p>
-            <button class="rfp-btn" type="button" @click="ensureConnected">
+            <button class="rfp-btn" type="button" @click="retryConnect">
               {{ t('remoteData.picker.retry') }}
             </button>
           </template>
@@ -135,6 +139,7 @@
               v-model="manualPath"
               class="rfp-input"
               type="text"
+              :data-testid="testIds.remotePickerList + '-path'"
               @keyup.enter="openDir(manualPath)"
             />
             <button class="rfp-btn" type="button" :disabled="loading" @click="openDir(currentPath)">
@@ -143,7 +148,31 @@
             <button class="rfp-btn" type="button" :disabled="currentPath === '/'" @click="goUp">
               {{ t('remoteData.goUp') }}
             </button>
+            <!-- 跳回主目录/根目录 / jump back to the configured home or root -->
+            <button
+              class="rfp-btn"
+              type="button"
+              :disabled="loading"
+              :title="t('remoteData.picker.goHomeHint')"
+              :data-testid="testIds.remotePickerGoHome"
+              @click="goHome"
+            >
+              ⌂ {{ t('remoteData.picker.goHome') }}
+            </button>
+            <button
+              class="rfp-btn"
+              type="button"
+              :disabled="loading || currentPath === '/'"
+              :data-testid="testIds.remotePickerGoRoot"
+              @click="goRoot"
+            >
+              / {{ t('remoteData.picker.goRoot') }}
+            </button>
           </div>
+          <!-- 记忆目录失效回退提示 / remembered path fallback notice -->
+          <p v-if="pathNotice" class="rfp-path-notice" :data-testid="testIds.remotePickerPathNotice">
+            ⚠ {{ pathNotice }}
+          </p>
 
           <div
             ref="remoteListEl"
@@ -163,7 +192,7 @@
               :data-key="entryPath(entry)"
             >
               <input
-                v-if="(mode === 'files' || entry.isDir) && !isFiltered(entry)"
+                v-if="entryCheckboxVisible(entry)"
                 :checked="isSelected(entry)"
                 type="checkbox"
                 @change="toggle(entry)"
@@ -183,6 +212,7 @@
           <div class="rfp-status">
             <span v-if="mode === 'files'" class="rfp-mini-actions">
               <button
+                v-if="!singleFile"
                 class="rfp-mini-btn"
                 type="button"
                 :disabled="loading || entries.length === 0"
@@ -198,7 +228,11 @@
               >
                 {{ t('remoteData.picker.clearSelection') }}
               </button>
-              {{ t('remoteData.picker.selectedFiles', { count: selected.length }) }}
+              <span :data-testid="testIds.remotePickerSingleStatus">
+                {{ singleFile
+                  ? t('remoteData.picker.singleFileSelected', { count: selected.length })
+                  : t('remoteData.picker.selectedFiles', { count: selected.length }) }}
+              </span>
             </span>
             <span v-else>
               {{ selected ? selected : t('remoteData.picker.noFolderSelected') }}
@@ -237,8 +271,17 @@
  * 浏览 SFTP 远端目录 → 勾选文件/目录 → 下载到本机临时文件夹
  * （系统 temp 的 xfais-remote-cache/，同尺寸跳过）→ 把本地路径交回
  * 调用方视图的既有处理流程。常显提示：不建议大规模处理。
- * mode='files'：多选，返回下载后的本地文件绝对路径列表；
+ * mode='files'：默认多选；multiple=false 为严格单文件模式（只能选恰好 1 个
+ *   文件，目录不可勾选），返回下载后的本地文件绝对路径列表；
  * mode='folder'：仅目录单选，返回下载后的本地目录路径。
+ * 每次打开按服务器 id 记住/恢复上次浏览目录（localStorage）；路径失效依次
+ * 回退到设置主目录 / 根目录并提示，提供跳回主目录/根目录按钮。
+ *
+ * mode='files': multi-select by default; multiple=false is a strict single-file
+ *   mode (exactly one file, folders never selectable); mode='folder': a single
+ *   directory. Remembers/restores the last browsed directory per server id in
+ *   localStorage; falls back to the configured home, then root, with a notice
+ *   when the remembered path is invalid.
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -258,10 +301,14 @@ const props = withDefaults(defineProps<{
   mode?: 'files' | 'folder'
   /** 仅允许这些扩展名的文件（不含点，如 ['poni']）；空 = 不过滤。 */
   extensions?: string[]
+  /** files 模式是否允许多选；false = 严格单文件模式（目录不可勾选、点选替换）。
+   *  Whether 'files' mode is multi-select; false = strict single-file mode. */
+  multiple?: boolean
 }>(), {
   visible: false,
   mode: 'files',
-  extensions: () => []
+  extensions: () => [],
+  multiple: true
 })
 
 const emit = defineEmits<{
@@ -289,10 +336,60 @@ const selected = ref<string[]>([])
 const downloading = ref(false)
 const progress = ref(0)
 const progressMessage = ref('')
+/** 路径回退提示 / notice shown when the remembered path had to fall back */
+const pathNotice = ref('')
 
-const canConfirm = computed(() =>
-  props.mode === 'files' ? selected.value.length > 0 : selected.value.length === 1
+/** 严格单文件模式 / strict single-file mode (files + multiple=false) */
+const singleFile = computed(() => props.mode === 'files' && !props.multiple)
+/** 主服务器 id，用作「上次目录」记忆的键 / primary server id = memory key */
+const serverKey = computed(() => primaryServer()?.id ?? '')
+
+const canConfirm = computed(() => {
+  if (props.mode === 'folder') return selected.value.length === 1
+  if (singleFile.value) return selected.value.length === 1
+  return selected.value.length > 0
+})
+const canConfirmCache = computed(() =>
+  singleFile.value ? cacheSelected.value.length === 1 : cacheSelected.value.length > 0
 )
+
+// ── 按服务器记忆上次打开的目录 / per-server remembered last directory ──────
+// localStorage 单一 JSON：{ [serverId]: path }，跨应用重启保留。
+const REMEMBER_KEY = 'xfaos.remotePicker.lastDir.v1'
+
+function readRemembered(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(REMEMBER_KEY)
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, string> = {}
+    for (const [id, value] of Object.entries(parsed)) {
+      if (typeof value === 'string' && value.startsWith('/')) out[id] = value
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+/** 写入某服务器的上次目录；id 由调用方固定，避免切换主服务器时串写。
+ *  Write the last directory for a server; the caller pins the id so a primary
+ *  switch cannot cross-contaminate another server's memory. */
+function writeRemembered(path: string, id: string = serverKey.value): void {
+  if (!id) return
+  try {
+    const all = readRemembered()
+    all[id] = path
+    localStorage.setItem(REMEMBER_KEY, JSON.stringify(all))
+  } catch {
+    /* 存储异常时仅保留内存态 / best-effort on blocked/full storage */
+  }
+}
+
+function rememberedPath(id: string = serverKey.value): string {
+  return readRemembered()[id] ?? ''
+}
 
 // ── 缓存池页签（无损压缩暂存；免下载直接选用）───────────────────────────
 const tab = ref<'remote' | 'cache'>('remote')
@@ -305,7 +402,18 @@ const cacheCompress = computed(() => settingsState.remoteSync?.cache?.compress !
 
 function switchTab(next: 'remote' | 'cache'): void {
   tab.value = next
-  if (next === 'cache') void loadCachePool()
+  if (next === 'cache') {
+    void loadCachePool()
+    return
+  }
+  // 回到远端页签：若主服务器在缓存页期间已切换（files/folder 模式同样适用），
+  // 或连接尚未建立，则重新定位并校验路径。
+  // Back to remote: relocate/validate if the primary changed while on the
+  // cache tab (applies to both modes), or if the session was never established.
+  if (props.visible && hasProfile.value && (relocatePending || !session.connected())) {
+    relocatePending = false
+    void ensureServer()
+  }
 }
 
 async function loadCachePool(): Promise<void> {
@@ -334,6 +442,12 @@ function isCacheFiltered(entry: CachePoolEntry): boolean {
 
 function toggleCache(entry: CachePoolEntry): void {
   if (boxJustApplied) return // 长按框选刚结束，吞掉随行的 click/change
+  if (isCacheFiltered(entry)) return
+  // 严格单文件：点选即替换，永远最多 1 项 / strict single-file: replace
+  if (singleFile.value) {
+    cacheSelected.value = cacheSelected.value[0] === entry.path ? [] : [entry.path]
+    return
+  }
   const idx = cacheSelected.value.indexOf(entry.path)
   if (idx >= 0) cacheSelected.value.splice(idx, 1)
   else cacheSelected.value.push(entry.path)
@@ -345,8 +459,22 @@ function cacheDate(mtime: number): string {
 }
 
 function confirmCache(): void {
-  if (cacheSelected.value.length === 0) return
-  emit('picked', { files: [...cacheSelected.value], folder: null })
+  if (!canConfirmCache.value) return
+  // 严格单文件兜底：剔除被过滤/失效的缓存项，要求恰好 1 个文件才交给调用方。
+  // Strict single-file guard: drop filtered/stale entries, require exactly 1.
+  const files = singleFile.value
+    ? cacheSelected.value
+        .filter(p => {
+          const cur = cacheEntries.value.find(e => e.path === p)
+          return !cur || !isCacheFiltered(cur)
+        })
+        .slice(0, 1)
+    : [...cacheSelected.value]
+  if (singleFile.value && files.length !== 1) {
+    cacheSelected.value = files
+    return
+  }
+  emit('picked', { files, folder: null })
   emit('close')
 }
 
@@ -357,6 +485,26 @@ function isFiltered(entry: RemoteEntry): boolean {
   return !props.extensions.some(ext => lower.endsWith(`.${ext.toLowerCase()}`))
 }
 
+/** 该行是否显示勾选框：
+ *  folder 模式 = 仅目录；严格单文件 = 仅未被过滤的文件（目录一律不可勾选）；
+ *  files 多选 = 未被过滤的文件/目录均可。
+ *  Whether a row shows a checkbox: folder → dirs only; strict single →
+ *  files only (folders never selectable); files multi → any non-filtered row. */
+function entryCheckboxVisible(entry: RemoteEntry): boolean {
+  if (isFiltered(entry)) return false
+  if (props.mode === 'folder') return entry.isDir
+  if (singleFile.value) return !entry.isDir
+  return true
+}
+
+// 打开/关闭弹窗：按服务器 id 恢复上次目录；切换服务器或连接后一律先校验
+// 路径再进入，失效依次回退「记忆目录 → 设置主目录 → 根目录」并提示。
+// On open, restore the remembered directory for the current server; every
+// connect/server switch validates the path before entering, falling back to
+// the configured home then '/' with a notice when the path is invalid.
+let ensureGen = 0
+let relocatePending = false
+
 watch(
   () => props.visible,
   async open => {
@@ -364,56 +512,171 @@ watch(
       selected.value = []
       connectError.value = ''
       cacheSelected.value = []
+      pathNotice.value = ''
       return
     }
     if (tab.value === 'cache') {
       void loadCachePool()
       return
     }
-    if (session.connected() || !hasProfile.value) return
-    connecting.value = true
-    try {
-      await ensureConnected()
-    } finally {
-      connecting.value = false
-    }
+    if (!hasProfile.value) return
+    relocatePending = false
+    await ensureServer()
   }
 )
 
-async function ensureConnected(): Promise<void> {
+// 切换主服务器时（弹窗打开期间）重新定位并校验：files / folder 模式都适用；
+// 若此时停在缓存池页签，则标记待重定位，回到远端页签时补做。
+// React to a primary change while the dialog is open (both files and folder
+// modes). If the cache tab is active, defer the relocation until we return.
+watch(serverKey, () => {
+  if (!props.visible || !hasProfile.value) return
+  if (tab.value === 'remote') void ensureServer()
+  else relocatePending = true
+})
+
+function retryConnect(): void {
+  void ensureServer()
+}
+
+async function ensureServer(): Promise<void> {
+  const gen = ++ensureGen
+  // 已连接到旧服务器 → 断开重连（各处理页「远端选择」固定用主服务器）
+  // Connected to a stale server → reconnect (pickers always use the primary).
+  if (
+    session.connected()
+    && serverKey.value
+    && session.activeServerId.value !== serverKey.value
+  ) {
+    await session.disconnect()
+    if (gen !== ensureGen) return // 期间又切换了主服务器 / superseded
+    selected.value = []
+  }
+  if (!session.connected()) {
+    connecting.value = true
+    try {
+      await ensureConnected(gen)
+    } finally {
+      if (gen === ensureGen) connecting.value = false
+    }
+    return
+  }
+  await enterRememberedDir(gen)
+}
+
+async function ensureConnected(gen: number): Promise<void> {
   connectError.value = ''
+  pathNotice.value = ''
   const err = await session.connect()
+  if (gen !== ensureGen) return // 过期结果不落地 / discard a stale result
   if (err) {
     const mismatch = err.includes('不匹配') || err.toLowerCase().includes('mismatch')
     connectError.value = mismatch ? t('remoteData.fingerprintChanged') : err
     return
   }
-  currentPath.value = primaryServer()?.remoteDir || '/'
-  manualPath.value = currentPath.value
-  await openDir(currentPath.value)
+  await enterRememberedDir(gen)
+}
+
+/** 进入记忆目录：逐个候选先 list 校验；失效依次回退「设置主目录 → 根目录」，
+ *  两种回退都提示；只有 list 成功才写记忆，连接/列举全失败不写任何路径。
+ *  Enter the remembered directory after validating each candidate; on failure
+ *  fall back to the configured home, then root, with a notice in both cases.
+ *  Memory is written only after a successful list; a total failure writes none. */
+async function enterRememberedDir(gen: number): Promise<void> {
+  if (!session.connected()) return
+  const id = serverKey.value // 固定本次所属服务器 / pin the server for this run
+  selected.value = []
+  loading.value = true
+  try {
+    const remembered = rememberedPath(id)
+    const home = primaryServer()?.remoteDir || '/'
+    // 候选顺序：记忆目录 → 设置主目录 → 根目录（去重、跳过空值）
+    // Candidate order: remembered → configured home → root (dedup, skip empty).
+    const candidates: string[] = []
+    for (const p of [remembered, home, '/']) {
+      if (p && !candidates.includes(p)) candidates.push(p)
+    }
+    let lastMessage = ''
+    for (const candidate of candidates) {
+      const result = await session.list(candidate)
+      if (gen !== ensureGen) return // 结果已过期 / superseded by a newer run
+      if (result.ok) {
+        connectError.value = ''
+        applyDirResult(result.path ?? candidate, result.entries, id)
+        // 未落在首选（记忆目录/主目录）时提示已回退
+        // Notice whenever we did not land on the first candidate.
+        pathNotice.value = candidate === candidates[0]
+          ? ''
+          : t('remoteData.picker.dirFallback', { path: candidate })
+        return
+      }
+      lastMessage = result.message ?? ''
+    }
+    // 连接/列举彻底失败：不写记忆、不假装回退成功；提示给出完整说法并
+    // 带上最后一条错误（常显 pathNotice，已连接时 connectError 不可见）。
+    // Total failure: no memory write and no fake success; show the full
+    // statement plus the last error through the always-visible pathNotice.
+    connectError.value = lastMessage || 'list failed'
+    currentPath.value = '/'
+    manualPath.value = '/'
+    entries.value = []
+    pathNotice.value = t('remoteData.picker.dirAllFailed', {
+      error: lastMessage,
+    })
+  } finally {
+    if (gen === ensureGen) loading.value = false
+  }
+}
+
+/** 落地一次成功的 list 结果（含写入记忆）。 / Commit a successful list result. */
+function applyDirResult(path: string, list: RemoteEntry[], id: string = serverKey.value): void {
+  currentPath.value = path
+  manualPath.value = path
+  entries.value = list
+  writeRemembered(path, id)
 }
 
 async function openDir(path: string): Promise<void> {
   if (!session.connected()) return
+  const id = serverKey.value
+  const gen = ensureGen
   loading.value = true
   try {
     const result = await session.list(path)
+    if (gen !== ensureGen) return // 主服务器已切换，丢弃过期结果
     if (!result.ok) {
-      connectError.value = result.message ?? 'list failed'
+      // 已连接时 connectError 只在未连接块渲染、不可见：改走常显的
+      // pathNotice 通道显示后端错误；列表与当前目录保持不变，路径框回退。
+      // While connected, connectError is hidden; surface the backend error
+      // through the always-visible pathNotice, keep the list/current dir, and
+      // roll the path input back to the actual current directory.
+      pathNotice.value = t('remoteData.picker.dirOpenFailed', {
+        error: result.message ?? 'list failed',
+      })
+      manualPath.value = currentPath.value
       return
     }
     connectError.value = ''
-    currentPath.value = result.path ?? path
-    manualPath.value = currentPath.value
-    entries.value = result.entries
+    pathNotice.value = ''
+    applyDirResult(result.path ?? path, result.entries, id)
   } finally {
-    loading.value = false
+    if (gen === ensureGen) loading.value = false
   }
 }
 
 function goUp(): void {
   if (currentPath.value === '/') return
   void openDir(currentPath.value.replace(/\/[^/]+$/, '') || '/')
+}
+
+/** 主目录 = 设置中配置的 remoteDir；根目录 = '/'。两者都走校验后的 openDir。
+ *  Home = configured remoteDir; root = '/'. Both go through validated openDir. */
+function goHome(): void {
+  void openDir(primaryServer()?.remoteDir || '/')
+}
+
+function goRoot(): void {
+  void openDir('/')
 }
 
 function entryPath(entry: RemoteEntry): string {
@@ -431,6 +694,13 @@ function toggle(entry: RemoteEntry): void {
   if (props.mode === 'folder') {
     // 目录单选 / folder mode: single selection, directories only
     selected.value = entry.isDir ? [path] : []
+    return
+  }
+  if (singleFile.value) {
+    // 严格单文件：目录永不入选，点另一个文件是替换而非累加
+    // Strict single-file: never a folder, clicking another file replaces.
+    if (entry.isDir || isFiltered(entry)) return
+    selected.value = selected.value[0] === path ? [] : [path]
     return
   }
   const idx = selected.value.indexOf(path)
@@ -557,7 +827,30 @@ function finalizeBoxSelect(sel: NonNullable<typeof boxSel.value>): void {
     if (ix > 0 && iy > 0 && key) keys.push(key)
   }
   const target = sel.kind === 'remote' ? selected : cacheSelected
+  const strict = singleFile.value
+  // 严格单文件白名单：只认当前列表里真实存在、未被过滤的文件/缓存行；
+  // 目录路径（即便被框选等路径污染）绝不进入选择状态。
+  // Strict single-file whitelist: only real, non-filtered file rows / cache
+  // rows; directory paths never enter the selection, even if polluted.
+  const allowed = new Set<string>()
+  if (strict && sel.kind === 'remote') {
+    for (const e of entries.value) {
+      if (!e.isDir && !isFiltered(e)) allowed.add(entryPath(e))
+    }
+  } else if (strict) {
+    for (const e of cacheEntries.value) {
+      if (!isCacheFiltered(e)) allowed.add(e.path)
+    }
+  }
   for (const k of keys) {
+    if (strict) {
+      if (!allowed.has(k)) continue
+      // 严格单文件模式下框选也只保留恰好 1 个文件
+      // In strict single-file mode box-selection also keeps exactly one file.
+      if (sel.mode === 'add') target.value = [k]
+      else target.value = []
+      break
+    }
     const idx = target.value.indexOf(k)
     if (sel.mode === 'add' && idx < 0) target.value.push(k)
     if (sel.mode === 'remove' && idx >= 0) target.value.splice(idx, 1)
@@ -570,6 +863,13 @@ function onRowNameClick(entry: RemoteEntry): void {
 }
 
 function selectAllRemote(): void {
+  // 严格单文件模式下「全选」按钮已在模板隐藏；此处兜底也只取第一个文件。
+  // Select-all is hidden in strict single-file mode; guard still keeps 1 file.
+  if (singleFile.value) {
+    const first = entries.value.find(e => !e.isDir && !isFiltered(e))
+    selected.value = first ? [entryPath(first)] : []
+    return
+  }
   for (const entry of entries.value) {
     if (entry.isDir && props.mode !== 'files') continue
     if (isFiltered(entry)) continue
@@ -579,6 +879,11 @@ function selectAllRemote(): void {
 }
 
 function selectAllCache(): void {
+  if (singleFile.value) {
+    const first = cacheEntries.value.find(e => !isCacheFiltered(e))
+    cacheSelected.value = first ? [first.path] : []
+    return
+  }
   for (const entry of cacheEntries.value) {
     if (isCacheFiltered(entry)) continue
     if (!cacheSelected.value.includes(entry.path)) cacheSelected.value.push(entry.path)
@@ -605,11 +910,33 @@ function humanSize(n: number): string {
 
 async function confirm(): Promise<void> {
   if (!canConfirm.value || downloading.value) return
+  // 严格单文件：confirm 再兜底一次——剔除当前列表中的目录项/被过滤文件，
+  // 目录路径（即便选择状态被框选污染）一律不下载，且必须恰好 1 个文件。
+  // Strict single-file: final guard — drop directory / filtered rows of the
+  // current listing; never download a directory, require exactly one file.
+  let paths: string[]
+  if (singleFile.value) {
+    paths = selected.value
+      .filter(p => {
+        const cur = entries.value.find(e => entryPath(e) === p)
+        // 不在当前列表中的旧选择（UI 只可能加入文件）仍允许 / stale pick
+        // from another directory is kept (UI can only have added a file).
+        if (!cur) return true
+        return !cur.isDir && !isFiltered(cur)
+      })
+      .slice(0, 1)
+    if (paths.length !== 1) {
+      selected.value = paths
+      return
+    }
+  } else {
+    paths = selected.value
+  }
   downloading.value = true
   progress.value = 0
   progressMessage.value = ''
   try {
-    const outcome = await session.download(selected.value, currentPath.value, {
+    const outcome = await session.download(paths, currentPath.value, {
       useTemp: true,
       // 无损压缩缓存池（v0.5.0）：下载入池 + 就地压缩 + TTL 惰性回收；
       // 池内命中直接取用（设置 → 远程数据同步 → 缓存池可关）。
@@ -687,6 +1014,16 @@ async function confirm(): Promise<void> {
   margin: 0 0 10px;
 }
 
+/* 记忆目录失效回退提示 / remembered-directory fallback notice */
+.rfp-path-notice {
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: rgba(234, 179, 8, 0.12);
+  color: #b45309;
+  margin: -2px 0 8px;
+}
+
 .rfp-empty {
   padding: 20px;
   text-align: center;
@@ -704,6 +1041,8 @@ async function confirm(): Promise<void> {
   display: flex;
   gap: 6px;
   margin-bottom: 8px;
+  /* 新增主目录/根目录按钮后允许换行 / wrap after the home/root buttons */
+  flex-wrap: wrap;
 }
 
 .rfp-input {

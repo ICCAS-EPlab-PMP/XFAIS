@@ -658,8 +658,11 @@ def _cancelled_result(
 
 #: 默认缓存池根目录（系统临时目录下）/ default pool root (under system temp)
 CACHE_POOL_DEFAULT_DIRNAME = "xfais-cache-pool"
-#: 无损压缩引擎支持的扩展名 / extensions the lossless engine supports
-_CACHE_COMPRESSIBLE_EXTS = (".tif", ".tiff", ".h5", ".hdf5")
+#: 无损压缩引擎支持的扩展名（TIFF→Deflate、HDF5→Bitshuffle+LZ4、
+#: EDF→Zlib；其余格式保持原样）/
+#: extensions the lossless engine supports (TIFF→Deflate, HDF5→
+#: Bitshuffle+LZ4, EDF→Zlib; other formats are kept as-is)
+_CACHE_COMPRESSIBLE_EXTS = (".tif", ".tiff", ".h5", ".hdf5", ".edf")
 #: 缓存保留时长钳制（分钟）：1 分钟 ～ 30 天 / TTL clamp: 1 min .. 30 days
 _CACHE_TTL_MIN, _CACHE_TTL_MAX = 1, 30 * 24 * 60
 
@@ -724,10 +727,10 @@ async def _compress_into_pool(
     send_progress: Callable[[float, str], Awaitable[None]],
     cancel_event: asyncio.Event,
 ) -> int:
-    """缓存池文件就地无损压缩（TIFF/HDF5）：逐个压到系统临时目录后
+    """缓存池文件就地无损压缩（TIFF/HDF5/EDF）：逐个压到系统临时目录后
     ``os.replace`` 原子替换原文件；单文件失败保留原文件不中断。
-    返回压缩成功的数量。Compress pool files in place; failures keep the raw
-    file. Returns the compressed count."""
+    返回压缩成功的数量。Compress pool files in place (TIFF/HDF5/EDF);
+    failures keep the raw file. Returns the compressed count."""
     from services.compressor import compress_files_for_staging
 
     compressed = 0
@@ -772,10 +775,10 @@ async def _action_download(
             "连接不存在或已超时，请重新连接",
         )
     # 缓存池模式：下载到 <cacheDir>/<serverKey>/<相对路径>，随后就地无损压缩
-    # （TIFF/HDF5），TTL 惰性回收；命中（池内同名文件已存在，可能是压缩副本，
+    # （TIFF/HDF5/EDF），TTL 惰性回收；命中（池内同名文件已存在，可能是压缩副本，
     # 体积与远端不等）直接跳过传输——「下次选择云端数据直接用缓存」。
-    # Cache-pool mode: download into the pool, compress in place, lazy TTL
-    # pruning; an existing pool entry short-circuits the transfer.
+    # Cache-pool mode: download into the pool, compress in place (TIFF/HDF5/
+    # EDF), lazy TTL pruning; an existing pool entry short-circuits the transfer.
     pool_mode = bool(payload.get("cachePool"))
     cache_ttl = _cache_ttl_minutes(payload)
     pool_root = ""

@@ -22,7 +22,7 @@ import {
   erfc,
   erfcx,
   erf,
-  faddeevaRe,
+  faddeevaReFast,
   besselI1e,
   incompleteGammaQ
 } from './special'
@@ -53,6 +53,21 @@ function safePow(base: number, exp: number): number {
   }
   const v = Math.pow(base, exp)
   return Number.isFinite(v) ? v : 0
+}
+
+/**
+ * Re w(i·zi), the Voigt height normaliser. It depends on the width ratio
+ * only, i.e. it is CONSTANT along one component curve — the model used to
+ * recompute it for every point.
+ */
+let voigtNormY = Number.NaN
+let voigtNormV = 1
+function voigtNormAt(zi: number): number {
+  if (zi !== voigtNormY) {
+    voigtNormV = faddeevaReFast(0, zi)
+    voigtNormY = zi
+  }
+  return voigtNormV
 }
 
 /**
@@ -99,8 +114,10 @@ export function peakValue(fn: PeakFnId, a: ArrayLike<number>, x: number): number
       const gam = widthOf(a3)
       const s2 = Math.SQRT2 * sig
       const zi = gam / s2
-      const nr = faddeevaRe((x - a1) / s2, zi)
-      const dr = faddeevaRe(0, zi)
+      // Fast real-part path + a memoised normaliser: the profile used to pay
+      // two general-branch Faddeeva evaluations per point (see special.ts).
+      const nr = faddeevaReFast((x - a1) / s2, zi)
+      const dr = voigtNormAt(zi)
       if (!(dr > 0) || !Number.isFinite(dr)) return 0
       const v = (a0 * nr) / dr
       return Number.isFinite(v) ? v : 0

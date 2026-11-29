@@ -1464,3 +1464,863 @@ def estimate_background_2d(
         raise ValueError(f"Unknown method: {method}")
 
     return background, subtracted, mask
+
+
+# ===========================================================================
+# Function 7: Position-numbered transmission log parsing
+#              按位置编号记录的透过率日志解析（纯文本 / 零文件 IO）
+# ===========================================================================
+#
+# 背景：背景扣除模块原用「按时序电离室文件自动匹配」求透过率，现改为
+# 「解析按位置编号记录的透过率日志 → 用户在界面里手动把位置匹配给样品文件」。
+# 本段只提供两类纯函数：日志文本 → 结构化解析结果；解析结果 → 透过率映射。
+# 解析函数只吃字符串，不接收路径、不 open 任何文件（桌面/Web 通用）。
+# Background: the log-import flow now parses a position-numbered transmission
+# log and lets the user pair each position to a sample file in the UI. These
+# pure helpers consume TEXT ONLY — no path, no filesystem access — so they are
+# safe to call from any transport.
+
+import math  # 供参考计数有效性判定 / finite-value checks
+
+MAX_TRANSMISSION_LOG_ENTRIES = 5000              # 条目数上限 / max entries
+MAX_TRANSMISSION_LOG_BYTES = 5 * 1024 * 1024     # 文本上限 5 MB / max text size
+
+# 位置列 / 透过率列关键词（大小写不敏感）/ column-name keywords
+_POSITION_COL_KEYWORDS = ("位置", "position", "pos", "序号", "编号", "index")
+_TRANSMISSION_COL_KEYWORDS = (
+    "透过率", "透射率", "透过", "透射", "transmission", "transmit",
+    "transmittance", "trans", "%",
+)
+
+# 格式 A 正则 / format A regexes
+_A_COUNTER_RE = re.compile(
+    r"^\s*(?P<name>[^=]+?)\s*=\s*"
+    r"(?P<value>[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)"
+)
+# 位置行只认「行首形态」：可选的行首序号 + position + 标签 + 冒号。
+# 标签可为数字（14）或非数字（blank）。行内出现的 "position 99" 不再触发分段。
+# Anchored at line start; label may be numeric or a word (e.g. blank).
+_A_POSITION_RE = re.compile(
+    r"^\s*(?:\d+\s+)?position\s*[:：]?\s*(?P<label>[^\s:：]+)\s*[:：]",
+    re.IGNORECASE,
+)
+# 旧版线站日志的采集文件名行（Will save data to file / File saved as）。
+# Legacy beamline acquisition-file lines; the EDF token is reduced to basename.
+_A_LEGACY_FILE_RE = re.compile(
+    r"(?:will\s+save\s+data\s+to\s+file|file\s+saved\s+as)\s*:?\s*(\S+\.edf)",
+    re.IGNORECASE,
+)
+_A_SAVING_RE = re.compile(r"saving\s+data\s+to\s+file\s*[:：]\s*(.+)$", re.IGNORECASE)
+_A_SHUTTER_RE = re.compile(r"x-ray\s+shutter\s+closed", re.IGNORECASE)
+_TIME_HAS_RE = re.compile(r"\d{1,2}:\d{2}:\d{2}")
+_TIME_FORMATS = (
+    "%a %b %d %H:%M:%S %Y",   # Wed Nov 25 14:31:41 2026
+    "%Y-%m-%d %H:%M:%S",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+)
+_FLOAT_HEAD_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+
+def _tlog_lines(text: str) -> list:
+    """Split log text into normalized lines (BOM / CRLF / trailing space tolerant).
+    将日志文本切分为规范化的行（容忍 BOM、CRLF、行尾空白）。
+    """
+    lines = [line.rstrip() for line in text.splitlines()]
+    if lines:
+        lines[0] = lines[0].lstrip("\ufeff")
+    return lines
+
+
+def _tlog_is_position_col(name: str) -> bool:
+    """Whether a header cell names the position column (single token, no spaces).
+    判断表头单元是否为「位置列」（单个词、不含空白、命中关键词）。
+    """
+    s = name.strip()
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    n = s.lower().strip(":：()%.、")
+    return any(kw in n for kw in _POSITION_COL_KEYWORDS)
+
+
+def _tlog_is_transmission_col(name: str) -> bool:
+    """Whether a header cell names a transmission column. 判断是否为透过率列。"""
+    n = name.strip().lower()
+    return any(kw in n for kw in _TRANSMISSION_COL_KEYWORDS)
+
+
+def _tlog_b_split(line: str) -> list:
+    """Split a format-B row by tabs or runs of >=2 whitespace.
+    按制表符或连续 >=2 个空白切分格式 B 的行（保留 "Pil Ct0" 这类含空格列名）。
+    """
+    s = line.strip()
+    cells = s.split("\t") if "\t" in s else re.split(r"\s{2,}", s)
+    return [c.strip() for c in cells]
+
+
+def _tlog_basename(token: str) -> str:
+    """Basename of an EDF path from a legacy log line (pure string, no IO).
+    取旧版日志行里 EDF 路径的文件名（纯字符串处理，零文件读写）。
+    """
+    return token.replace("\\", "/").split("/")[-1].strip()
+
+
+def _tlog_key_and_position(label: str):
+    """Derive (key, position) from a format-A position label.
+    由格式 A 位置标签推导 (key, position)：数字标签→十进制串 + 整数；
+    非数字标签→标签原文 + None。
+    """
+    if re.fullmatch(r"[+-]?\d+", label):
+        position = int(label)
+        return str(position), position
+    return label, None
+
+
+def _tlog_first_data_cell_is_int(following: list) -> bool:
+    """Whether the first non-empty, non-comment row after a loose header starts
+    with an integer cell (a real format-B data row). / 松散表头之后首个非空、
+    非注释行的首单元格是否为整数（真正的格式 B 数据行）。"""
+    for row in following:
+        s = row.strip()
+        if not s or s.startswith("#"):
+            continue
+        cells = s.split()  # loose tables are single-space split / 松散表按单空格切
+        if not cells:
+            return False
+        first = _tlog_first_float(cells[0])
+        return first is not None and first == int(first)
+    return False
+
+
+def _tlog_b_header(line: str, following=None):
+    """Return (cells, single_space) when `line` looks like a format-B header.
+    当 `line` 像格式 B 表头时返回 (表头单元, 是否单空格尽力切分)，否则 None。
+    单空格分隔时 tab/≥2 空白切分只得到 1 列，改按单空格尽力再切一次；该松散
+    路径仅当表头至少 2 格、且紧随的首个有效数据行首列为整数时才成立，避免把
+    以位置关键词开头的散文/残缺日志误判为格式 B。
+    """
+    cells = _tlog_b_split(line)
+    if len(cells) >= 2 and _tlog_is_position_col(cells[0]):
+        return cells, False
+    if len(cells) == 1:
+        words = cells[0].split()
+        if len(words) >= 2 and _tlog_is_position_col(words[0]):
+            if following is not None and _tlog_first_data_cell_is_int(following):
+                return words, True
+    return None
+
+
+def _tlog_first_float(text: str):
+    """First float in a cell (ignores a trailing rate like '(x/s)').
+    取单元内首个浮点数（忽略括号里的速率等后缀）。
+    """
+    m = _FLOAT_HEAD_RE.search(text)
+    return float(m.group(0)) if m else None
+
+
+def _tlog_finite(value) -> bool:
+    """Whether value is a finite real number. 是否为有限实数。"""
+    return isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _tlog_lookup_ci(raw: dict, name):
+    """Case-insensitive counter lookup inside one entry's raw dict.
+    在某条目的 raw 字典里按名称（大小写不敏感）取计数值。
+    """
+    if name is None:
+        return None
+    target = str(name).strip().lower()
+    for key, value in raw.items():
+        if key.strip().lower() == target:
+            return value
+    return None
+
+
+def _tlog_choose_counter(requested, counters: list):
+    """Pick the effective counter column (exact case-insensitive, else first).
+    选定实际使用的计数列：先精确匹配（大小写不敏感），否则回退到第一列并告警。
+    """
+    if not counters:
+        return None, ["No counter columns found in log. / 日志中未找到任何计数列。"]
+    req = (requested or "").strip().lower()
+    for col in counters:
+        if col.strip().lower() == req:
+            return col, []
+    warn = (
+        f"Requested counter '{requested}' not found; fallback to '{counters[0]}'. "
+        f"/ 所选计数器 '{requested}' 不存在，回退为 '{counters[0]}'。"
+    )
+    return counters[0], [warn]
+
+
+def _tlog_parse_timestamp(raw):
+    """Best-effort ISO parse of a format-A time line; None when unparseable.
+    尽力把格式 A 的时间行解析为 ISO 字符串；解析不了返回 None（不算错）。
+    """
+    if not raw:
+        return None
+    for fmt in _TIME_FORMATS:
+        try:
+            return datetime.strptime(raw.strip(), fmt).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def _tlog_parse_a_block(block: list, pending_edf=None):
+    """Parse one format-A segment into (raw, data_file, timestamp_raw).
+    解析格式 A 的一段，返回 (计数器字典, 数据文件路径, 原始时间串)。
+
+    ``data_file`` 优先级（高 → 低）/ priority for ``data_file`` (high → low):
+      ① 段【内部】的旧版采集行（"Will save data to file" / "File saved as"）
+        的 basename —— 块内旧版采集行优先；
+        a legacy acquisition line INSIDE this block → its basename (highest);
+      ② 段间「待定 EDF 名」(``pending_edf``)：上一个段被
+        "X-RAY SHUTTER CLOSED" 截断之后、本段 Position 行之前（或文件开头
+        首个 Position 行之前）落在块外的旧版采集行 basename，由调用方携带
+        给紧随其后的段；
+        a "pending EDF name" (``pending_edf``): the basename of a legacy
+        acquisition line OUTSIDE any block — in the gap after the previous
+        "X-RAY SHUTTER CLOSED" and before this Position line (also before
+        the very first Position line) — carried to the NEXT block;
+      ③ 段内 "Saving data to file:" 行的路径（如 diode 二极管图路径）。
+        the in-block "Saving data to file:" path (e.g. a diode image).
+    旧版采集行优先：diode 文件是二极管图、不是样品图像；段内与块间都没有
+    旧版采集行时（新版日志）保持原有行为，仍用 "Saving data to file:" 路径。
+    Legacy lines win because a diode file is the diode image, not the sample;
+    when no legacy source exists (new-style logs) behaviour is unchanged and
+    the "Saving data to file:" path is kept. ``data_file`` stays a basename
+    whenever it comes from a legacy line.
+    """
+    raw = {}
+    data_file = None
+    legacy_file = None
+    ts_raw = None
+    for line in block:
+        cm = _A_COUNTER_RE.match(line)
+        if cm:
+            raw[cm.group("name").strip()] = float(cm.group("value"))
+        sm = _A_SAVING_RE.search(line)
+        if sm and data_file is None:
+            data_file = sm.group(1).strip()
+        lm = _A_LEGACY_FILE_RE.search(line)
+        if lm and legacy_file is None:
+            legacy_file = _tlog_basename(lm.group(1))
+        if (ts_raw is None and not cm and _TIME_HAS_RE.search(line)
+                and not sm):
+            ts_raw = line.strip()
+    # 旧版线站的 "Will save data to file" / "File saved as" 才是真正的采集 EDF，
+    # 优先采用其 basename；否则回退到段间待定 EDF 名，再回退到
+    # "Saving data to file:" 的全路径。/ Legacy lines name the real
+    # acquisition EDF (basename); prefer them, then the pending EDF name,
+    # then the "Saving data to file:" full path.
+    if legacy_file is not None:
+        data_file = legacy_file
+    elif pending_edf is not None:
+        data_file = pending_edf
+    return raw, data_file, ts_raw
+
+
+def _tlog_parse_a(lines: list, counter: str) -> dict:
+    """Parse format A (raw acquisition log) into the standard result dict.
+    解析格式 A（采集原始日志）为标准结果字典。
+    """
+    warnings: list = []
+    starts = []
+    # 段外（块间/文件开头）旧版采集行的「待定 EDF 名」：每个 Position 段被
+    # "X-RAY SHUTTER CLOSED" 截断后、下一个 Position 行之前（含文件开头首个
+    # Position 行之前）落在块外的采集行，按 basename 携带给紧随其后的段；
+    # 遇到 Position 行即结算并清空，只作用于下一个段（不向后漂移）。
+    # "Pending EDF name": legacy acquisition lines OUTSIDE the blocks — in
+    # the gap after the previous "X-RAY SHUTTER CLOSED" and before the next
+    # Position line (also before the first one) — are carried to the NEXT
+    # block as a basename, then reset so they never leak to later blocks.
+    pending_by_start = []
+    pending_edf = None
+    inside_block = False
+    for idx, line in enumerate(lines):
+        m = _A_POSITION_RE.match(line)
+        if m:
+            starts.append((idx, m.group("label"), idx + 1))
+            pending_by_start.append(pending_edf)
+            pending_edf = None
+            inside_block = True
+            continue
+        if inside_block and _A_SHUTTER_RE.search(line):
+            inside_block = False
+            continue
+        if not inside_block:
+            lm = _A_LEGACY_FILE_RE.search(line)
+            if lm and pending_edf is None:
+                pending_edf = _tlog_basename(lm.group(1))
+    if len(starts) > MAX_TRANSMISSION_LOG_ENTRIES:
+        raise ValueError(
+            f"Too many log entries ({len(starts)} > {MAX_TRANSMISSION_LOG_ENTRIES}); "
+            f"refusing to parse a possible wrong file. "
+            f"/ 日志条目过多（{len(starts)} > {MAX_TRANSMISSION_LOG_ENTRIES}），"
+            f"疑似误选了大文件，拒绝解析。"
+        )
+
+    blocks = []
+    for k, (start_idx, label, line_no) in enumerate(starts):
+        end_idx = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
+        block = []
+        for bl in lines[start_idx:end_idx]:
+            if _A_SHUTTER_RE.search(bl):
+                break
+            block.append(bl)
+        blocks.append((label, line_no, block))
+
+    # 收集全部计数列名（按首次出现顺序）/ ordered union of counter names
+    parsed_blocks = []
+    counters_ordered: list = []
+    for k, (label, line_no, block) in enumerate(blocks):
+        raw, data_file, ts_raw = _tlog_parse_a_block(block, pending_by_start[k])
+        key, position = _tlog_key_and_position(label)
+        parsed_blocks.append((key, position, label, line_no, raw, data_file, ts_raw))
+        for cname in raw:
+            if not any(cname.strip().lower() == c.strip().lower()
+                       for c in counters_ordered):
+                counters_ordered.append(cname)
+
+    chosen, cw = _tlog_choose_counter(counter, counters_ordered)
+    warnings.extend(cw)
+
+    seen = {}
+    positions = []
+    for key, position, label, line_no, raw, data_file, ts_raw in parsed_blocks:
+        if key in seen:
+            warnings.append(
+                f"Duplicate position {label} at line {line_no} ignored "
+                f"(first seen at line {seen[key]}). "
+                f"/ 位置 {label} 重复（第 {line_no} 行），保留首次出现"
+                f"（第 {seen[key]} 行）。"
+            )
+            continue
+        seen[key] = line_no
+        counter_value = _tlog_lookup_ci(raw, chosen)
+        if not raw:
+            warnings.append(
+                f"Unparseable segment at line {line_no} (position {label}): "
+                f"no counter readings. / 第 {line_no} 行（位置 {label}）的段"
+                f"无法解析：没有任何计数器读数。"
+            )
+        elif counter_value is None:
+            warnings.append(
+                f"Missing selected counter '{chosen}' in segment at line "
+                f"{line_no} (position {label}). / 第 {line_no} 行"
+                f"（位置 {label}）缺少所选计数器 '{chosen}'。"
+            )
+        ts_iso = _tlog_parse_timestamp(ts_raw)
+        ts_best = ts_iso if ts_iso else (ts_raw if ts_raw else None)
+        positions.append({
+            "key": key,
+            "position": position,
+            "label": label,
+            "counter_value": counter_value,
+            "transmission_pct": None,
+            "timestamp": ts_best,
+            "timestamp_raw": ts_raw,
+            "timestamp_parsed": ts_iso,
+            "data_file": data_file,
+            "raw": raw,
+            "line": line_no,
+        })
+    return {
+        "format": "A",
+        "counters": counters_ordered,
+        "counter": chosen,
+        "reference_position": None,
+        "reference_counter_value": None,
+        "positions": positions,
+        "warnings": warnings,
+    }
+
+
+def _tlog_parse_b(lines: list, counter: str) -> dict:
+    """Parse format B (extracted result table) into the standard result dict.
+    解析格式 B（提取结果表）为标准结果字典。
+    """
+    warnings: list = []
+
+    # 参考注释 / reference comment（取第一条含位置号的参考注释）
+    reference_position = None
+    reference_counter_value = None
+    for line in lines:
+        s = line.strip()
+        if not s.startswith("#"):
+            continue
+        if "参考" not in s and "reference" not in s.lower():
+            continue
+        m = re.search(
+            r"(?:位置|position|pos|序号|编号)\s*[:：]?\s*(\d+)", s, re.IGNORECASE,
+        )
+        if not m:
+            continue
+        reference_position = int(m.group(1))
+        if "=" in s:
+            reference_counter_value = _tlog_first_float(s.split("=", 1)[1])
+        break
+
+    # 表头 / header（首列为位置列；单空格分隔时按单空格尽力再切）
+    header_line_no = None
+    headers = []
+    single_space = False
+    for line_no, line in enumerate(lines, 1):
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        found = _tlog_b_header(s, lines[line_no:])
+        if found is not None:
+            header_line_no = line_no
+            headers, single_space = found
+            break
+
+    if single_space:
+        warnings.append(
+            "Header appears to be single-space separated; applied a "
+            "best-effort single-space split (column names containing spaces "
+            "may be broken). / 表头疑似单空格分隔，已按单空格做尽力解析"
+            "（含空格的列名可能被拆开）。"
+        )
+
+    if header_line_no is None:
+        warnings.append(
+            "No header row (whose first column is a position column) found; "
+            "no entries parsed. / 未找到首列为位置列的表头行，未解析出任何条目。"
+        )
+        return {
+            "format": "B",
+            "counters": [],
+            "counter": None,
+            "reference_position": reference_position,
+            "reference_counter_value": reference_counter_value,
+            "positions": [],
+            "warnings": warnings,
+        }
+
+    # 列分类：位置列为第 0 列，透过率列按关键词，其余为计数列
+    # Column classification (position = col 0 by spec)
+    trans_idx = None
+    for i in range(1, len(headers)):
+        if _tlog_is_transmission_col(headers[i]):
+            trans_idx = i
+            break
+    counter_indices = [i for i in range(1, len(headers)) if i != trans_idx]
+    counters = [headers[i].strip() for i in counter_indices]
+    chosen, cw = _tlog_choose_counter(counter, counters)
+    warnings.extend(cw)
+    chosen_idx = None
+    for i in counter_indices:
+        if headers[i].strip().lower() == (chosen or "").strip().lower():
+            chosen_idx = i
+            break
+
+    # 数据行 / data rows（表头之后、首列为整数的行）
+    rows = []
+    for line_no, line in enumerate(lines, 1):
+        if line_no <= header_line_no:
+            continue
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        cells = s.split() if single_space else _tlog_b_split(line)
+        if not cells:
+            continue
+        pos_val = _tlog_first_float(cells[0])
+        if pos_val is None or pos_val != int(pos_val):
+            continue
+        rows.append((line_no, cells))
+    if len(rows) > MAX_TRANSMISSION_LOG_ENTRIES:
+        raise ValueError(
+            f"Too many log entries ({len(rows)} > {MAX_TRANSMISSION_LOG_ENTRIES}); "
+            f"refusing to parse a possible wrong file. "
+            f"/ 日志条目过多（{len(rows)} > {MAX_TRANSMISSION_LOG_ENTRIES}），"
+            f"疑似误选了大文件，拒绝解析。"
+        )
+
+    seen = {}
+    positions = []
+    for line_no, cells in rows:
+        position = int(float(cells[0]))
+        if position in seen:
+            warnings.append(
+                f"Duplicate position {position} at line {line_no} ignored "
+                f"(first seen at line {seen[position]}). "
+                f"/ 位置号 {position} 重复（第 {line_no} 行），保留首次出现"
+                f"（第 {seen[position]} 行）。"
+            )
+            continue
+        seen[position] = line_no
+        raw = {}
+        for i in counter_indices:
+            raw[headers[i].strip()] = (
+                _tlog_first_float(cells[i]) if i < len(cells) else None
+            )
+        counter_value = (
+            _tlog_first_float(cells[chosen_idx])
+            if (chosen_idx is not None and chosen_idx < len(cells)) else None
+        )
+        trans_pct = (
+            _tlog_first_float(cells[trans_idx])
+            if (trans_idx is not None and trans_idx < len(cells)) else None
+        )
+        if counter_value is None:
+            warnings.append(
+                f"Missing selected counter '{chosen}' at line {line_no} "
+                f"(position {position}). / 第 {line_no} 行（位置 {position}）"
+                f"缺少所选计数器 '{chosen}'。"
+            )
+        positions.append({
+            "key": str(position),
+            "position": position,
+            "label": cells[0].strip(),
+            "counter_value": counter_value,
+            "transmission_pct": trans_pct,
+            "timestamp": None,
+            "timestamp_raw": None,
+            "timestamp_parsed": None,
+            "data_file": None,
+            "raw": raw,
+            "line": line_no,
+        })
+    return {
+        "format": "B",
+        "counters": counters,
+        "counter": chosen,
+        "reference_position": reference_position,
+        "reference_counter_value": reference_counter_value,
+        "positions": positions,
+        "warnings": warnings,
+    }
+
+
+def _tlog_detect(lines: list):
+    """Detect log format: strict B header > A Position blocks > loose B header.
+    自动识别格式：严格 B 表头 > A 的 Position 段 > 单空格尽力 B 表头。
+    顺序很重要：行首 "Position <标签>:" 属于格式 A，绝不能被单空格尽力表头
+    误判为 B；仅当全文无任何 Position 段时才尝试单空格 B 表头。
+    """
+    # 1) 严格 B 表头（tab 或 >=2 空白，至少 2 列）/ strict B header
+    for line in lines:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        cells = _tlog_b_split(s)
+        if len(cells) >= 2 and _tlog_is_position_col(cells[0]):
+            return "B"
+    # 2) 格式 A / format A (line-start Position blocks + counter lines)
+    has_position = any(_A_POSITION_RE.match(line) for line in lines)
+    has_counter = any(_A_COUNTER_RE.match(line) for line in lines)
+    if has_position and has_counter:
+        return "A"
+    # 3) 单空格尽力 B 表头（仅在无 Position 段时）/ loose single-space B header
+    #    收紧：仅当表头 ≥2 格且紧随的首个有效数据行首列为整数时才认定，否则
+    #    回落到「无法识别」，避免散文/残缺日志被误判为格式 B。
+    if not has_position:
+        for idx, line in enumerate(lines):
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            found = _tlog_b_header(s, lines[idx + 1:])
+            if found is not None and found[1]:
+                return "B"
+    return None
+
+
+def parse_transmission_log(
+    log_text: str, log_format: str = "auto", counter: str = "Pil Ct0",
+) -> dict:
+    """
+    Parse a position-numbered transmission log (TEXT ONLY, no file IO).
+    解析「按位置编号记录的透过率日志」文本（纯字符串，零文件读写）。
+
+    Two supported formats / 支持的两种格式:
+      - ``A`` (raw acquisition log): per-measurement blocks beginning with a
+        line-start ``... Position <label>: ...`` line (label may be numeric or
+        a word such as ``blank``); ``Name = value`` counter lines; a time line;
+        optional acquisition-file lines (``Saving data to file:`` and legacy
+        ``Will save data to file`` / ``File saved as``); terminated by
+        ``X-RAY SHUTTER CLOSED`` / the next Position line / EOF.
+        采集原始日志：每段以行首 ``Position <标签>:`` 起始（标签可为数字或
+        ``blank`` 等词），含 ``Name = value`` 计数器行、时间行、可选的采集
+        文件名行（含旧版 ``Will save data to file`` / ``File saved as``），
+        以快门/下一段/文件末尾结束。
+      - ``B`` (extracted result table): ``# 参考: 位置 n  Counter = value``
+        comment, a header ``位置<TAB>Counter<TAB>透过率(%)``, then data rows.
+        提取结果表：参考注释 + 表头（首列为位置列）+ 数据行。
+
+    ``data_file`` priority (format A) / 格式 A 的 ``data_file`` 优先级:
+      legacy acquisition lines (``Will save data to file`` / ``File saved as``)
+      name the real sample EDF and win over the ``Saving data to file:`` path
+      (a diode image, not the sample): ① a legacy line INSIDE the block →
+      its basename; ② else a "pending EDF name" — legacy lines OUTSIDE the
+      block, in the gap after the previous ``X-RAY SHUTTER CLOSED`` and before
+      the next Position line (also before the first Position line) → basename
+      carried to the NEXT block; ③ else the in-block ``Saving data to file:``
+      path. Blocks with no legacy source keep the existing path unchanged.
+      旧版采集行（``Will save data to file`` / ``File saved as``）登记的是真正
+      的样品 EDF，优先于 ``Saving data to file:`` 的路径（diode 二极管图而非
+      样品）：① 段内旧版采集行 → basename；② 否则「待定 EDF 名」——上一个段
+      被 ``X-RAY SHUTTER CLOSED`` 截断后、下一个 Position 行之前（含文件开头）
+      落在块外的旧版采集行 basename，携带给紧随其后的段；③ 否则段内
+      ``Saving data to file:`` 路径。无旧版来源的段沿用原有路径、行为不变。
+
+    Parameters
+    ----------
+    log_text : str
+        The full log text pasted/uploaded by the frontend. BOM/CRLF tolerated.
+        前端粘贴/上传的完整日志文本，容忍 BOM、CRLF、行尾空白。
+    log_format : str
+        ``"auto"`` (default), ``"A"`` or ``"B"``. ``auto`` detects B first,
+        then A; raises ``ValueError`` when neither matches. Forced formats
+        parse best-effort (empty positions + warning if nothing matches).
+        ``auto``（默认）先判 B 再判 A，都不匹配时报错；强制格式尽力解析。
+    counter : str
+        Counter column to use (default ``"Pil Ct0"``). Case-insensitive;
+        falls back to the first counter column with a warning when missing.
+        使用的计数列名（默认 ``Pil Ct0``），大小写不敏感，缺失时回退并告警。
+
+    Returns
+    -------
+    dict
+        ``{
+          "format": "A"|"B",                 # 实际格式 / detected format
+          "counters": [str, ...],            # 可选计数列（按出现顺序）
+          "counter": str|None,               # 实际使用的计数列
+          "reference_position": int|None,    # 格式 B 注释参考位置
+          "reference_counter_value": float|None,  # 注释参考计数值
+          "positions": [                     # 逐位置条目 / per-position entries
+            {
+              "key": str,                    # 稳定键：数字标签→十进制串("13")，
+                                            # 非数字标签→标签原文("blank")
+              "position": int|None,         # 数字标签→整数；非数字→None
+              "label": str,                 # 原始位置标签
+              "counter_value": float|None,  # 所选计数列的值
+              "transmission_pct": float|None, # 格式 B 透过率列（否则 None）
+              "timestamp": str|None,        # 最佳时间（ISO 或原始串或 None）
+              "timestamp_raw": str|None,    # 原始时间行字符串
+              "timestamp_parsed": str|None, # 解析后的 ISO 时间（失败 None）
+              "data_file": str|None,        # 格式 A 采集 EDF（basename/路径）
+              "raw": {str: float|None, ...},# 该条目全部计数列 → 值
+              "line": int,                  # 条目在文本中的行号（从 1 起）
+            }, ...
+          ],
+          "warnings": [str, ...],            # 双语告警列表
+        }``
+
+    Raises
+    ------
+    ValueError
+        Non-string text, unknown format, unrecognizable log (auto only), or
+        more than ``MAX_TRANSMISSION_LOG_ENTRIES`` entries.
+    """
+    if not isinstance(log_text, str):
+        raise ValueError("log_text must be a string. / log_text 必须是字符串。")
+    fmt = (log_format or "auto").strip().lower()
+    if fmt not in ("auto", "a", "b"):
+        raise ValueError(
+            f"Unknown log format '{log_format}' (expected auto/A/B). "
+            f"/ 未知日志格式 '{log_format}'（应为 auto/A/B）。"
+        )
+    lines = _tlog_lines(log_text)
+    if fmt == "auto":
+        detected = _tlog_detect(lines)
+        if detected is None:
+            raise ValueError(
+                "Unrecognized transmission log: no format-B header (first "
+                "column = position) and no format-A Position blocks with "
+                "counter lines. / 无法识别透过率日志：既无格式 B 表头（首列为"
+                "位置列），也无格式 A 的 Position 段与等号计数行。"
+            )
+    else:
+        detected = "A" if fmt == "a" else "B"
+    if detected == "B":
+        return _tlog_parse_b(lines, counter)
+    return _tlog_parse_a(lines, counter)
+
+
+def _tlog_key_of(value, available: set, position_to_key: dict):
+    """Map a reference (key string or numeric position) to an entry key.
+    把显式/注释参考（key 字符串或数字位置）解析为条目的 key。
+    """
+    if value is None:
+        return None
+    if isinstance(value, str) and value in available:
+        return value
+    try:
+        return position_to_key.get(int(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _tlog_resolve_reference(parsed: dict, ref_position, available: set,
+                            values: dict, position_to_key: dict,
+                            warnings: list):
+    """Resolve the effective reference KEY: explicit > comment > max counter.
+    解析生效参考 key：显式传入 > 注释参考 > 计数最大的位置。
+    注释参考不在表中时先追加双语告警再回退；显式传入不存在仍报错。
+    """
+    # 1) 显式传入 / explicit
+    if ref_position is not None:
+        ref = _tlog_key_of(ref_position, available, position_to_key)
+        if ref is None or ref not in available:
+            raise ValueError(
+                f"Reference position '{ref_position}' does not exist in the log. "
+                f"/ 参考位置 '{ref_position}' 在日志中不存在。"
+            )
+        return ref
+    # 2) 注释参考 / comment reference
+    cr = parsed.get("reference_position")
+    if cr is not None:
+        cref = _tlog_key_of(cr, available, position_to_key)
+        if cref is not None and cref in available:
+            return cref
+        warnings.append(
+            f"Comment reference position {cr} is not among the parsed entries; "
+            f"falling back to the position with the largest counter value. "
+            f"/ 注释参考位置 {cr} 不在条目表中，回退为计数最大的位置。"
+        )
+    # 3) 计数最大的位置 / max-counter position
+    finite = [(k, v) for k, v in values.items() if _tlog_finite(v)]
+    if not finite:
+        raise ValueError(
+            "No usable counter values to pick a reference position. "
+            "/ 没有可用的计数值，无法确定参考位置。"
+        )
+    return max(finite, key=lambda kv: kv[1])[0]
+
+
+def compute_transmission_map(
+    parsed: dict, ref_position=None, counter: str = None,
+) -> dict:
+    """
+    Compute a ``key -> T(%)`` map from a parse result (no re-parsing).
+    由解析结果计算 ``key -> 透过率(%)`` 映射；换参考/换计数列直接重算即可，
+    不必重新解析日志。Compute from an existing parse result; re-call with a
+    different ``ref_position`` / ``counter`` to recompute without parsing again.
+
+    Rules / 规则:
+      * An entry that carries ``transmission_pct`` (format B's transmission
+        column) uses that value directly.
+        自带 ``transmission_pct`` 的条目（格式 B 透过率列）直接采用。
+      * Otherwise ``T(%) = counter / reference_counter * 100``.
+        否则 ``T(%) = 该位置计数 / 参考位置计数 * 100``。
+      * Reference priority: explicit ``ref_position`` > comment reference >
+        the entry with the largest counter value. When the comment reference
+        exists but is not among the entries, a bilingual warning is appended
+        before falling back. 参考优先级：显式 > 注释 > 计数最大的条目；注释
+        参考不在表中时先追加双语告警再回退。
+      * ``ref_position`` may be a numeric position or a ``key`` string (e.g.
+        ``"blank"``); an explicit reference that does not exist raises a
+        bilingual ``ValueError``. ``ref_position`` 可为数字位置或 key 字符串
+        （如 ``"blank"``）；显式参考不存在时抛双语 ``ValueError``。
+      * Reference counter of 0 raises a bilingual ``ValueError``.
+        参考计数为 0 时抛双语 ``ValueError``。
+
+    Parameters
+    ----------
+    parsed : dict
+        Result of :func:`parse_transmission_log`.
+    ref_position : int or str, optional
+        Explicit reference (highest priority): a numeric position or a ``key``
+        string such as ``"blank"``. 显式参考（最高优先）：数字位置或 key 字符串。
+    counter : str, optional
+        Recompute using a different counter column (looked up in each entry's
+        ``raw``). 换用其它计数列重算（在每条 ``raw`` 中按名取值）。
+
+    Returns
+    -------
+    dict
+        ``{
+          "reference_key": str|None,        # 生效参考条目的稳定键
+          "reference_position": int|None,  # 生效参考的数字位置（非数字标签为 None）
+          "counter": str|None,             # 实际生效的计数列
+          "transmissions": {str: float|None, ...},  # key -> T(%)，键恒为字符串
+          "warnings": [str, ...],
+        }``
+
+    Raises
+    ------
+    ValueError
+        Reference counter is zero/unavailable, or the reference position does
+        not exist. 参考计数为 0/不可用，或参考位置不存在。
+    """
+    positions = parsed.get("positions", []) or []
+    counters = parsed.get("counters", []) or []
+    warnings: list = []
+    eff_counter = counter if counter else parsed.get("counter")
+    if eff_counter and counters and not any(
+        c.strip().lower() == eff_counter.strip().lower() for c in counters
+    ):
+        warnings.append(
+            f"Counter '{eff_counter}' is not among the parsed columns. "
+            f"/ 计数列 '{eff_counter}' 不在解析出的列中。"
+        )
+
+    # 逐条目取生效计数值，并建立 key <-> 数字位置映射
+    # Per-entry values (keyed by the stable string key) + position lookup.
+    values = {}
+    key_position = {}
+    position_to_key = {}
+    for entry in positions:
+        key = entry["key"]
+        val = _tlog_lookup_ci(entry.get("raw", {}), eff_counter) if eff_counter else None
+        if val is None:
+            val = entry.get("counter_value")
+        values[key] = val
+        pos = entry.get("position")
+        key_position[key] = pos
+        if pos is not None and pos not in position_to_key:
+            position_to_key[pos] = key
+
+    transmissions = {}
+    need_ratio = []
+    for entry in positions:
+        key = entry["key"]
+        tp = entry.get("transmission_pct")
+        if _tlog_finite(tp):
+            transmissions[key] = float(tp)
+        else:
+            need_ratio.append(key)
+
+    available = set(values.keys())
+    effective_ref_key = None
+    if need_ratio:
+        ref_key = _tlog_resolve_reference(
+            parsed, ref_position, available, values, position_to_key, warnings,
+        )
+        ref_val = values.get(ref_key)
+        if not _tlog_finite(ref_val) or ref_val == 0:
+            raise ValueError(
+                f"Reference counter for '{ref_key}' is zero or unavailable "
+                f"— cannot compute transmission. / 参考 '{ref_key}' 的计数为 0 "
+                f"或不可用，无法计算透过率。"
+            )
+        for key in need_ratio:
+            val = values.get(key)
+            if not _tlog_finite(val):
+                transmissions[key] = None
+                warnings.append(
+                    f"No usable counter for '{key}'; transmission left empty. "
+                    f"/ 条目 '{key}' 无可用计数，透过率留空。"
+                )
+            else:
+                transmissions[key] = val / ref_val * 100.0
+        effective_ref_key = ref_key
+    else:
+        # 全部直接来自透过率列：参考仅供参考，不参与计算 / direct values only
+        raw_ref = (ref_position if ref_position is not None
+                   else parsed.get("reference_position"))
+        effective_ref_key = _tlog_key_of(raw_ref, available, position_to_key)
+
+    return {
+        "reference_key": effective_ref_key,
+        "reference_position": (
+            key_position.get(effective_ref_key)
+            if effective_ref_key is not None else None
+        ),
+        "counter": eff_counter,
+        "transmissions": transmissions,
+        "warnings": warnings,
+    }

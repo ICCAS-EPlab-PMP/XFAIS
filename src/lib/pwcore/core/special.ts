@@ -678,3 +678,137 @@ export function faddeevaRe(x: number, y: number): number {
   }
   return faddeeva(x, y).re
 }
+
+// ---------------------------------------------------------------------------
+// Real-part fast path for the Voigt model (2026-11-25)
+// ---------------------------------------------------------------------------
+
+/**
+ * Local-Taylor node table for Re w(z), upper half plane, |z| < 8.
+ *
+ * WHY: the general branches above are accurate but cost 0.4–1.2 µs per
+ * point (a 300-term series with a `Math.hypot` test per term inside |z| < 3,
+ * a slowly convergent continued fraction, an erfi series near the real
+ * axis). A Voigt component was therefore ~37× slower to evaluate than a
+ * Gaussian — which showed up as anchor-drag lag and slow Voigt fits once
+ * Voigt became a default shape.
+ *
+ * WHAT: w is entire, so around any node z0 it is its own Taylor series
+ *   w(z0 + d) = Σ c_n d^n,   c_0 = w(z0), c_1 = −2 z0 w(z0) + 2i/√π,
+ *   (n+1) c_{n+1} = −2 z0 c_n − 2 c_{n−1},
+ * with the coefficients of e^{−z²} erfc(−iz). Nodes sit every 0.5 along x
+ * and every 1.5 along y, so |d| ≤ 0.79 and ~40 terms reach 1e-17. Node
+ * values come from the accurate general branches ONCE (lazy, < 1 ms).
+ *
+ * VERIFIED against independent Simpson quadrature of
+ * Re w = (y/π) ∫ e^{−t²}/((x−t)²+y²) dt over 3 ≤ |z| < 8: worst relative
+ * error 2.7e-11 (the continued-fraction branch it replaces: 1.3e-8, with a
+ * ~4e-5 pocket near |z| ≈ 3 just above the real axis).
+ */
+const FW_HX = 0.5
+const FW_XMAX = 8
+const FW_YSTEP = 1.5
+const FW_YMAX = 7.5
+const FW_TERMS = 40
+const FW_NX = Math.round((2 * FW_XMAX) / FW_HX) + 1
+const FW_NY = Math.round(FW_YMAX / FW_YSTEP) + 1
+let fwCoef: Float64Array | null = null
+
+function buildFastTables(): Float64Array {
+  const coef = new Float64Array(FW_NX * FW_NY * FW_TERMS * 2)
+  for (let iy = 0; iy < FW_NY; iy++) {
+    const zy = iy * FW_YSTEP
+    for (let ix = 0; ix < FW_NX; ix++) {
+      const zx = -FW_XMAX + ix * FW_HX
+      const base = (iy * FW_NX + ix) * FW_TERMS * 2
+      const w0 = faddeeva(zx, zy)
+      coef[base] = w0.re
+      coef[base + 1] = w0.im
+      coef[base + 2] = -2 * (zx * w0.re - zy * w0.im)
+      coef[base + 3] = -2 * (zx * w0.im + zy * w0.re) + 2 * INV_SQRT_PI
+      for (let n = 1; n + 1 < FW_TERMS; n++) {
+        const pr = coef[base + (n - 1) * 2]!
+        const pi = coef[base + (n - 1) * 2 + 1]!
+        const cr = coef[base + n * 2]!
+        const ci = coef[base + n * 2 + 1]!
+        coef[base + (n + 1) * 2] = (-2 * (zx * cr - zy * ci) - 2 * pr) / (n + 1)
+        coef[base + (n + 1) * 2 + 1] = (-2 * (zx * ci + zy * cr) - 2 * pi) / (n + 1)
+      }
+    }
+  }
+  return coef
+}
+
+/**
+ * Real part of the asymptotic erfcx expansion at w (|w| ≥ 8), optimal
+ * truncation — the Re-only form of {@link erfcxAsymptotic} without the
+ * per-term `Math.hypot`.
+ */
+function erfcxAsymptoticRe(wx: number, wy: number): number {
+  const den = wx * wx + wy * wy
+  const invRe = wx / den
+  const invIm = -wy / den
+  const w2x = wx * wx - wy * wy
+  const w2y = 2 * wx * wy
+  const d2 = w2x * w2x + w2y * w2y
+  const inv2Re = w2x / d2
+  const inv2Im = -w2y / d2
+  let sumRe = 1
+  let sumIm = 0
+  let termRe = 1
+  let termIm = 0
+  let best = Number.POSITIVE_INFINITY
+  for (let k = 1; k < 200; k += 1) {
+    const c = -(2 * k - 1) / 2
+    const nr = c * (termRe * inv2Re - termIm * inv2Im)
+    const ni = c * (termRe * inv2Im + termIm * inv2Re)
+    termRe = nr
+    termIm = ni
+    const mag = Math.abs(termRe) + Math.abs(termIm)
+    if (mag > best) break
+    best = mag
+    sumRe += termRe
+    sumIm += termIm
+    if (mag < 1e-18 * (Math.abs(sumRe) + Math.abs(sumIm))) break
+  }
+  return INV_SQRT_PI * (sumRe * invRe - sumIm * invIm)
+}
+
+/**
+ * Re w(x + i y) for y ≥ 0 — the quantity the Voigt profile needs — through
+ * the node table (|z| < 8) and the asymptotic expansion beyond. Allocation
+ * free, no `Math.hypot`; ≈ 0.1 µs per point against 0.4–1.2 µs for
+ * {@link faddeevaRe}. y < 0 falls back to the general function.
+ */
+export function faddeevaReFast(x: number, y: number): number {
+  if (Number.isNaN(x) || Number.isNaN(y)) return Number.NaN
+  if (y < 0) return faddeeva(x, y).re
+  if (x * x + y * y >= 64) return erfcxAsymptoticRe(y, -x)
+  const c = fwCoef ?? (fwCoef = buildFastTables())
+  let ix = Math.round((x + FW_XMAX) / FW_HX)
+  if (ix < 0) ix = 0
+  else if (ix >= FW_NX) ix = FW_NX - 1
+  let iy = Math.round(y / FW_YSTEP)
+  if (iy >= FW_NY) iy = FW_NY - 1
+  const base = (iy * FW_NX + ix) * FW_TERMS * 2
+  const dx = x - (-FW_XMAX + ix * FW_HX)
+  const dy = y - iy * FW_YSTEP
+  let pr = 1
+  let pi = 0
+  let sr = c[base]!
+  let si = c[base + 1]!
+  for (let n = 1; n < FW_TERMS; n++) {
+    const nr = pr * dx - pi * dy
+    const ni = pr * dy + pi * dx
+    pr = nr
+    pi = ni
+    const cr = c[base + n * 2]!
+    const ci = c[base + n * 2 + 1]!
+    const ar = cr * pr - ci * pi
+    const ai = cr * pi + ci * pr
+    sr += ar
+    si += ai
+    if (Math.abs(ar) + Math.abs(ai) <= 1e-17 * (Math.abs(sr) + Math.abs(si))) break
+  }
+  return sr
+}

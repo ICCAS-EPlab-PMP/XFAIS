@@ -27,7 +27,7 @@
 
     <!-- Center: Canvas -->
     <div class="mc-center">
-      <RemotePickerButton mode="files" @picked="paths => paths[0] && openImagePath(paths[0])" />
+      <RemotePickerButton mode="files" :multiple="false" @picked="paths => paths[0] && openImagePath(paths[0])" />
       <ServerPickerButton
         v-if="!transport.isDesktop()"
         mode="files"

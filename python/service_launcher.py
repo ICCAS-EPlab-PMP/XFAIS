@@ -5290,6 +5290,82 @@ async def _handle_bg_log_ct0_transmission(
     }
 
 
+async def _handle_bg_transmission_log_parse(
+    payload: dict[str, Any],
+    send_progress: Callable[[float, str], Awaitable[None]],
+    cancel_event: asyncio.Event,
+) -> dict[str, Any]:
+    """Parse a position-numbered transmission log TEXT and compute a T(%) map.
+    解析「按位置编号记录的透过率日志」文本并计算逐位置透过率映射。
+
+    Text-only / 纯文本：前端传 ``log_text``（粘贴/上传的日志内容），绝不传
+    文件路径——本动作不 open 任何文件、不做任何文件读写（桌面/Web 通用）。
+    返回扁平信封（与 ionchamber_match 一致，前端按 ``payload.data`` 读取）：
+    ``parse`` 为原样解析结果，``transmissions`` 为 key -> T(%) 映射（键恒为
+    字符串，JSON 中不会出现 None 字典键），另附 ``reference_key`` /
+    ``reference_position`` / ``counter`` / ``warnings`` / ``count``。
+    """
+    await send_progress(0.0, "Parsing transmission log...")
+
+    log_text = payload.get("log_text")
+    if not isinstance(log_text, str) or not log_text.strip():
+        return {"status": "error", "message": "Missing log_text / 缺少日志文本"}
+
+    # 5 MB 上限，防误选大文件 / 5 MB cap against a wrongly-picked large file
+    max_bytes = BgSubtractor.MAX_TRANSMISSION_LOG_BYTES
+    if len(log_text.encode("utf-8", errors="ignore")) > max_bytes:
+        return {
+            "status": "error",
+            "message": (
+                f"log_text exceeds {max_bytes} bytes (5 MB) limit. "
+                f"/ 日志文本超过 5 MB 上限。"
+            ),
+        }
+
+    log_format = payload.get("format", "auto")
+    counter = payload.get("counter", "Pil Ct0")
+    ref_position = payload.get("ref_position", None)
+
+    try:
+        parsed = await _run_blocking(
+            BgSubtractor.parse_transmission_log, log_text, log_format, counter,
+        )
+    except ValueError as exc:
+        return {"status": "error", "message": str(exc)}
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"status": "error", "message": f"Failed to parse log: {exc}"}
+
+    if cancel_event.is_set():
+        return {"status": "cancelled", "message": "Cancelled by user"}
+
+    # 能给参考时计算透过率映射 / compute the map when a reference is available
+    try:
+        computed = await _run_blocking(
+            BgSubtractor.compute_transmission_map, parsed, ref_position,
+        )
+    except ValueError as exc:
+        computed = {
+            "reference_key": None,
+            "reference_position": None,
+            "counter": counter,
+            "transmissions": {},
+            "warnings": [f"Transmission not computed: {exc} / 未计算透过率：{exc}"],
+        }
+
+    await send_progress(1.0, "Complete")
+    return {
+        "status": "ok",
+        "parse": parsed,
+        "transmissions": computed["transmissions"],
+        "reference_key": computed.get("reference_key"),
+        "reference_position": computed["reference_position"],
+        "counter": computed["counter"],
+        "warnings": list(parsed.get("warnings", []))
+                     + list(computed.get("warnings", [])),
+        "count": len(parsed.get("positions", [])),
+    }
+
+
 async def _handle_bg_subtract_batch(
     payload: dict[str, Any],
     send_progress: Callable[[float, str], Awaitable[None]],
@@ -6116,6 +6192,7 @@ async def handle_bg_subtract(
       - subtract: Single file subtraction (sample / T - background)
       - preview_sample / preview_background / preview_result: Preview image file
       - ionchamber_match: Auto-match ionchamber files to data files
+      - transmission_log_parse: Parse a position-numbered transmission log (text)
       - transmission_file_match: Match an imported transmission CSV/JSON to data files
       - batch: Batch process a folder of files
       - scan_folder: Scan folder and return list of image files
@@ -6141,6 +6218,8 @@ async def handle_bg_subtract(
         return await _handle_bg_log_ct0_parse(payload, send_progress, cancel_event)
     elif action == "log_ct0_transmission":
         return await _handle_bg_log_ct0_transmission(payload, send_progress, cancel_event)
+    elif action == "transmission_log_parse":
+        return await _handle_bg_transmission_log_parse(payload, send_progress, cancel_event)
     elif action == "transmission_file_match":
         return await _handle_bg_transmission_file_match(
             payload, send_progress, cancel_event,
@@ -7911,12 +7990,12 @@ async def handle_compress(
     send_progress: Callable[[float, str], Awaitable[None]],
     cancel_event: asyncio.Event,
 ) -> dict[str, Any]:
-    """Lossless data compression (TIFF Deflate / HDF5 Bitshuffle+LZ4), v0.5.0.
+    """Lossless data compression (TIFF Deflate / HDF5 Bitshuffle+LZ4 / EDF Zlib).
 
     Thin forwarder — the engine lives in services/compressor.py so the
     tifffile/hdf5plugin imports stay out of this module's import path.
-    数据无损压缩（TIFF Deflate / HDF5 Bitshuffle+LZ4，v0.5.0）。仅做转发——
-    引擎位于 services/compressor.py，tifffile/hdf5plugin 导入不进入本模块
+    数据无损压缩（TIFF Deflate / HDF5 Bitshuffle+LZ4 / EDF Zlib）。仅做转发
+    ——引擎位于 services/compressor.py，tifffile/hdf5plugin 导入不进入本模块
     导入路径。
     """
     from services.compressor import handle_compress as _run
@@ -8057,12 +8136,12 @@ async def handle_server_fs(
 
         if compress:
             # Lossless compression via the v0.5.0 engine (TIFF→Deflate,
-            # HDF5→Bitshuffle+LZ4). Unsupported formats (EDF…) are reported
-            # by the compressor as skipped; the destination is backend-chosen
+            # HDF5→Bitshuffle+LZ4, EDF→Zlib). Other formats are reported by
+            # the compressor as skipped; the destination is backend-chosen
             # inside the session workspace, so the user-output gate does not
             # apply (containment is enforced by this handler).
-            # 经 v0.5.0 无损压缩引擎处理（TIFF→Deflate、HDF5→Bitshuffle+LZ4）；
-            # 不支持的格式（EDF 等）由压缩器计为跳过。输出目录由后端自选
+            # 经 v0.5.0 无损压缩引擎处理（TIFF→Deflate、HDF5→Bitshuffle+LZ4、
+            # EDF→Zlib）；其余格式由压缩器计为跳过。输出目录由后端自选
             # （会话工作区内），不适用用户输出路径门，containment 由本函数保证。
             from services.compressor import compress_files_for_staging
 

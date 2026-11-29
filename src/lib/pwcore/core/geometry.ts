@@ -19,7 +19,7 @@
 import type { ParamValues } from '../shared/types'
 import type { PeakFnId } from '../shared/registry'
 import { PEAK_FN_MAP } from '../shared/registry'
-import { evalPeak } from './models'
+import { peakValue } from './models'
 
 export type AnchorKind = 'main' | 'leftHalf' | 'rightHalf' | 'quarter'
 
@@ -36,11 +36,23 @@ export interface PeakGeometry {
   quarterX: number | null
 }
 
-/** One evaluation of the peak component at a scalar x. */
-function at(fn: PeakFnId, p: ParamValues, x: number): number {
-  const out = evalPeak(fn, p, [x])
-  const v = out[0]
+/**
+ * One evaluation of the peak component at a scalar x, on a PACKED positional
+ * parameter vector. Measurement runs hundreds of these per anchor frame; the
+ * former `evalPeak(fn, p, [x])` allocated two arrays per point.
+ * 标量求值直接吃打包好的位置参数向量：锚点每帧要跑几百次，原来的
+ * `evalPeak(fn, p, [x])` 每个点都分配两个数组。
+ */
+function at(fn: PeakFnId, a: ArrayLike<number>, x: number): number {
+  const v = peakValue(fn, a, x)
   return Number.isFinite(v) ? v : 0
+}
+
+/** Positional (a0, a1, …) copy in registry order. */
+function packOf(fn: PeakFnId, p: ParamValues): number[] {
+  const meta = PEAK_FN_MAP.get(fn)
+  if (!meta) return []
+  return meta.params.map((pm) => p[pm.key] ?? 0)
 }
 
 /** Representative width used to size the search window (positive params only). */
@@ -63,9 +75,7 @@ function widthHint(fn: PeakFnId, p: ParamValues): number {
 }
 
 /** Locate the model maximum near a1 by a coarse scan + golden-section refine. */
-function findMax(fn: PeakFnId, p: ParamValues): { x: number; y: number } {
-  const a1 = p['a1'] ?? 0
-  const w = widthHint(fn, p)
+function findMax(fn: PeakFnId, a: ArrayLike<number>, a1: number, w: number): { x: number; y: number } {
   const lo = a1 - 4 * w
   const hi = a1 + 4 * w
   const n = 96
@@ -73,7 +83,7 @@ function findMax(fn: PeakFnId, p: ParamValues): { x: number; y: number } {
   let bestY = Number.NEGATIVE_INFINITY
   for (let i = 0; i <= n; i++) {
     const x = lo + ((hi - lo) * i) / n
-    const y = at(fn, p, x)
+    const y = at(fn, a, x)
     if (y > bestY) {
       bestY = y
       bestX = x
@@ -85,25 +95,25 @@ function findMax(fn: PeakFnId, p: ParamValues): { x: number; y: number } {
   const g = (Math.sqrt(5) - 1) / 2
   let c = r - g * (r - l)
   let d = l + g * (r - l)
-  let fc = at(fn, p, c)
-  let fd = at(fn, p, d)
+  let fc = at(fn, a, c)
+  let fd = at(fn, a, d)
   for (let i = 0; i < 40; i++) {
     if (fc > fd) {
       r = d
       d = c
       fd = fc
       c = r - g * (r - l)
-      fc = at(fn, p, c)
+      fc = at(fn, a, c)
     } else {
       l = c
       c = d
       fc = fd
       d = l + g * (r - l)
-      fd = at(fn, p, d)
+      fd = at(fn, a, d)
     }
   }
   const x = (l + r) / 2
-  const y = at(fn, p, x)
+  const y = at(fn, a, x)
   return { x, y: Number.isFinite(y) ? y : 0 }
 }
 
@@ -114,7 +124,7 @@ function findMax(fn: PeakFnId, p: ParamValues): { x: number; y: number } {
  */
 function crossX(
   fn: PeakFnId,
-  p: ParamValues,
+  a: ArrayLike<number>,
   center: number,
   level: number,
   dir: -1 | 1,
@@ -123,19 +133,21 @@ function crossX(
   if (!(level > 0)) return null
   const maxDist = w * 1e6
   let prevX = center
-  let prevY = at(fn, p, center)
+  let prevY = at(fn, a, center)
   if (!(prevY > level)) return null
   let d = Math.max(w * 0.02, Number.EPSILON * Math.abs(center))
   for (let guard = 0; guard < 200 && d <= maxDist; guard++) {
     const x = center + dir * d
-    const y = at(fn, p, x)
+    const y = at(fn, a, x)
     if (!(y > level)) {
-      // bisect between prevX (above) and x (at/below)
+      // bisect between prevX (above) and x (at/below). 44 halvings take the
+      // bracket (≤ 0.7 × the last march step) ~1e-13 of the half width —
+      // past that the result no longer moves in double precision.
       let lo = prevX
       let hi = x
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 44; i++) {
         const mid = (lo + hi) / 2
-        if (at(fn, p, mid) > level) lo = mid
+        if (at(fn, a, mid) > level) lo = mid
         else hi = mid
       }
       return (lo + hi) / 2
@@ -150,15 +162,17 @@ function crossX(
 /** Measure all anchor positions for one peak component. */
 export function measurePeakGeometry(fn: PeakFnId, p: ParamValues): PeakGeometry {
   const w = widthHint(fn, p)
-  const mx = findMax(fn, p)
+  const a = packOf(fn, p)
+  const a1 = p['a1'] ?? 0
+  const mx = findMax(fn, a, a1, w)
   const half = mx.y / 2
   const quarter = mx.y / 4
   return {
     centerX: mx.x,
     height: mx.y,
-    leftHalfX: crossX(fn, p, mx.x, half, -1, w),
-    rightHalfX: crossX(fn, p, mx.x, half, 1, w),
-    quarterX: crossX(fn, p, mx.x, quarter, 1, w)
+    leftHalfX: crossX(fn, a, mx.x, half, -1, w),
+    rightHalfX: crossX(fn, a, mx.x, half, 1, w),
+    quarterX: crossX(fn, a, mx.x, quarter, 1, w)
   }
 }
 

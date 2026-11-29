@@ -102,6 +102,13 @@ export interface FitOptions {
   xMax: number | null
   /** Built-in peak function constraints (percent variation from initial estimate). */
   constraints: PeakConstraints
+  /**
+   * Optional (default false): clamp every peak amplitude a0 to be ≥ 0 with a HARD lower
+   * bound. Off by default because a dip peak is legitimate; batch refits of one template
+   * over many curves turn it on, where a peak that is absent in some curve would otherwise
+   * fold over into a negative. 峰高非负硬下界（默认关闭，批量拟合开启）。
+   */
+  nonNegativeAmplitude?: boolean
 }
 
 export interface FitRequest {

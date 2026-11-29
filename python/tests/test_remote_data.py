@@ -691,6 +691,48 @@ def test_cache_pool_download_compresses_in_place(monkeypatch, tmp_path):
     assert tifs[0].parent == dats[0].parent
 
 
+def test_cache_pool_compresses_edf_including_uppercase(monkeypatch, tmp_path):
+    """缓存池就地压缩覆盖 EDF：小写 .edf 与大写 .EDF 都进入可压缩过滤
+    （``_CACHE_COMPRESSIBLE_EXTS``），不可压缩文件保持原样。
+    Pool-mode in-place compression must include EDF: both lowercase .edf and
+    uppercase .EDF pass the compressible filter; non-compressible files stay
+    byte-identical."""
+    tree = {
+        "/data": None,
+        "/data/run1": None,
+        "/data/run1/frame.edf": b"RAW-EDF" * 16,
+        "/data/run1/CAP.EDF": b"RAW-EDF-UPPER" * 16,
+        "/data/run1/notes.dat": b"plain-notes",
+    }
+    sftp = FakeSFTP(tree)
+    cache_dir = tmp_path / "pool"
+    calls: list = []
+
+    async def fake_staging(files, out_dir, send_progress, cancel_event):
+        calls.append([os.path.basename(f) for f in files])
+        produced = Path(out_dir) / Path(files[0]).name
+        produced.parent.mkdir(parents=True, exist_ok=True)
+        produced.write_bytes(b"COMPRESSED")
+        return {"status": "ok", "files": [{"status": "ok", "outputPath": str(produced)}]}
+
+    _patch_pool_compressor(monkeypatch, fake_staging)
+    result = _ok(_pool_download(
+        monkeypatch, sftp, cache_dir,
+        paths=["/data/run1/frame.edf", "/data/run1/CAP.EDF", "/data/run1/notes.dat"],
+    ))
+    assert result["cachePool"] is True
+    assert result["compressedCount"] == 2
+    # 大写扩展名也命中过滤（lower() 后匹配）/ uppercase matches too
+    assert sorted(name for call in calls for name in call) == ["CAP.EDF", "frame.edf"]
+    edfs = sorted(cache_dir.glob("srv-1/*/data/run1/frame.edf"))
+    caps = sorted(cache_dir.glob("srv-1/*/data/run1/CAP.EDF"))
+    dats = list(cache_dir.glob("srv-1/*/data/run1/notes.dat"))
+    assert len(edfs) == 1 and len(caps) == 1 and len(dats) == 1
+    assert edfs[0].read_bytes() == b"COMPRESSED"   # EDF 被压缩副本原子替换
+    assert caps[0].read_bytes() == b"COMPRESSED"   # 大写 .EDF 同样被替换
+    assert dats[0].read_bytes() == b"plain-notes"  # 不可压缩保持原样
+
+
 def test_cache_pool_hit_skips_transfer(monkeypatch, tmp_path):
     """池内已有同远端文件的副本（任何历史操作文件夹、可能是压缩副本、
     尺寸与远端不等）→ 跳过传输直接取用；对远端零读取。"""

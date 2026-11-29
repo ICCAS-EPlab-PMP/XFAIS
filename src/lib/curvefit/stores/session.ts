@@ -7,8 +7,9 @@ import type { DemoKind, ParsedData } from '@/lib/pwcore/shared/types'
 import { platform } from '../platform/platform'
 import { loadDemo, loadParsed, useSpectrum } from '../stores/spectrum'
 import { makeDemoData, parseData } from '../core-bridge/engine'
-import { clearPeaks, clearResults, resetBaselineForData } from '../stores/peaks'
+import { clearPeaks, clearResults, resetBaselineForData, resetPlacementForData } from '../stores/peaks'
 import { resetFitState } from '../stores/fit'
+import { cancelSmooth } from '../stores/smooth-work'
 import { clearHistory } from '../stores/undo'
 import { useUi } from '../stores/ui'
 import { pushToast } from '../stores/toast'
@@ -26,6 +27,8 @@ export const DEMO_LABELS: { id: string; label: string; kind: DemoKind }[] = [
 function adoptNewData(): void {
   const sp = useSpectrum()
   const ui = useUi()
+  // A live smoothing preview belongs to the previous y column.
+  cancelSmooth()
   clearPeaks()
   clearResults()
   resetFitState()
@@ -35,6 +38,9 @@ function adoptNewData(): void {
   // Kβ 映射）引用峰 id——随会话一并重置。
   resetAnalysisState()
   resetBaselineForData(sp.meta.xMin, sp.meta.xMax, sp.meta.yMin + (sp.meta.yMax - sp.meta.yMin) * 0.02)
+  // The automatic placement FWHM belongs to the data table (a user-pinned
+  // value is kept — it is a setting, not data).
+  resetPlacementForData(sp.x.value, sp.y.value)
   ui.step.value = 'baseline'
   ui.subtractPreview.value = false
   ui.popover.value = null

@@ -87,17 +87,6 @@
                   @click="currentSampleIndex = idx"
                 >
                   <span class="bgs-file-list-name" :title="fp">{{ extractFileName(fp) }}</span>
-                  <NumberField
-                    v-if="transmissionSource === 'per-file'"
-                    :model-value="perFileTransmissions[fp]"
-                    class="bgs-input bgs-input-tiny"
-                    min="0"
-                    max="100"
-                    step="0.1"
-                    placeholder="%"
-                    @click.stop
-                    @update:model-value="(v) => { if (v != null) perFileTransmissions[fp] = v }"
-                  />
                   <button
                     type="button"
                     class="bgs-file-list-remove"
@@ -184,11 +173,11 @@
             </label>
             <label class="bgs-radio-label">
               <input v-model="transmissionSource" type="radio" value="file" data-testid="bg-trans-file-radio" />
-              <span>{{ t('bgSubtract.transFile') }}</span>
+              <span>{{ t('bgSubtract.sourceFile') }}</span>
             </label>
             <label class="bgs-radio-label">
               <input v-model="transmissionSource" type="radio" value="log" data-testid="bg-trans-log-radio" />
-              <span>{{ t('bgSubtract.transLog') }}</span>
+              <span>{{ t('bgSubtract.sourceLog') }}</span>
             </label>
           </div>
 
@@ -213,177 +202,44 @@
             />
           </div>
 
-          <!-- Ionchamber folder + match + filters / 电离室文件夹 + 匹配 + 过滤 -->
-          <!-- Keep visible after a successful match even though the source
-               auto-switches to per-file (the matched values take effect as
-               per-file transmissions) — otherwise the table the user just
-               earned would vanish with the card. / 匹配成功后来源自动切到
-               “分别设置”（匹配值作为逐文件透射率生效），卡片必须保留——否则
-               刚得到的匹配表会跟着卡片一起消失。 -->
+          <!-- Compact popover entries / 紧凑浮窗入口：per-file 与 ionchamber
+               的完整控件已搬到下方 Teleport 浮窗，侧栏只留打开按钮 + 一行
+               状态摘要，不再有大块内联面板。
+               The full per-file / ionchamber controls now live in the
+               teleported popovers below; the sidebar keeps only a trigger
+               button and a one-line status summary. -->
+          <button
+            v-if="transmissionSource === 'per-file'"
+            type="button"
+            class="bgs-btn"
+            :data-testid="testIds.bgPerFilePopoverTrigger"
+            @click="openPerFilePopover"
+          >
+            {{ t('bgSubtract.transPerFile') }}
+          </button>
+          <!-- Independent of the per-file trigger: after a successful
+               ionchamber match the source flips to 'per-file', but the
+               ionchamber popover (holding the match table) must stay
+               reachable. / 与逐文件入口相互独立：电离室匹配成功后来源切到
+               'per-file'，但存放匹配表的电离室浮窗入口必须仍可见。 -->
           <template v-if="transmissionSource === 'ionchamber' || ionchamberMatches.length > 0">
-            <FileDialogButton
-              v-model="ionchamberFolder"
-              mode="openFolder"
-              :label="t('bgSubtract.ionchamberFolder')"
-            />
-
-            <!-- Background ionchamber file / 背景电离室文件 -->
-            <FileDialogButton
-              v-model="bgIonchamberPath"
-              mode="openFile"
-              :label="t('bgSubtract.bgIonchamberFile')"
-              :filters="[{ name: 'All Files', extensions: ['*'] }]"
-            />
-            <div v-if="!bgIonchamberPath" class="bgs-match-warning">
-              ⚠ {{ t('bgSubtract.noBgIonchamberWarning') }}
-            </div>
-
-            <!-- Ionchamber mode / 计算模式（单通道 or 前后通道） -->
-            <div class="bgs-field">
-              <label class="bgs-label">{{ t('bgSubtract.ionMode') }}</label>
-              <select v-model="ionchamberMode" class="bgs-select" data-testid="bg-ion-mode">
-                <option value="single">{{ t('bgSubtract.ionModeSingle') }}</option>
-                <option value="dual">{{ t('bgSubtract.ionModeDual') }}</option>
-              </select>
-            </div>
-
-            <!-- Ionchamber channel selector / 电离室通道选择（单通道） -->
-            <div v-if="ionchamberMode === 'single'" class="bgs-field">
-              <label class="bgs-label">{{ t('bgSubtract.ionchamberChannel') }}</label>
-              <select v-model="ionchamberChannel" class="bgs-select">
-                <option value="Ionchamber0">Ionchamber0 (I₀)</option>
-                <option value="Ionchamber1">Ionchamber1 (I₁)</option>
-                <option value="Ionchamber2">Ionchamber2 (I₂)</option>
-              </select>
-            </div>
-
-            <!-- Dual mode: before/after channel pairs / 前后通道模式 -->
-            <template v-else>
-              <p class="bgs-ion-formula">{{ t('bgSubtract.ionDualFormula') }}</p>
-              <div class="bgs-dual-grid">
-                <div class="bgs-field">
-                  <label class="bgs-label">{{ t('bgSubtract.ionSampleBefore') }}</label>
-                  <select v-model="ionSampleBefore" class="bgs-select">
-                    <option value="Ionchamber0">Ionchamber0 (I₀)</option>
-                    <option value="Ionchamber1">Ionchamber1 (I₁)</option>
-                    <option value="Ionchamber2">Ionchamber2 (I₂)</option>
-                  </select>
-                </div>
-                <div class="bgs-field">
-                  <label class="bgs-label">{{ t('bgSubtract.ionSampleAfter') }}</label>
-                  <select v-model="ionSampleAfter" class="bgs-select">
-                    <option value="Ionchamber0">Ionchamber0 (I₀)</option>
-                    <option value="Ionchamber1">Ionchamber1 (I₁)</option>
-                    <option value="Ionchamber2">Ionchamber2 (I₂)</option>
-                  </select>
-                </div>
-                <div class="bgs-field">
-                  <label class="bgs-label">{{ t('bgSubtract.ionBgBefore') }}</label>
-                  <select v-model="ionBgBefore" class="bgs-select">
-                    <option value="Ionchamber0">Ionchamber0 (I₀)</option>
-                    <option value="Ionchamber1">Ionchamber1 (I₁)</option>
-                    <option value="Ionchamber2">Ionchamber2 (I₂)</option>
-                  </select>
-                </div>
-                <div class="bgs-field">
-                  <label class="bgs-label">{{ t('bgSubtract.ionBgAfter') }}</label>
-                  <select v-model="ionBgAfter" class="bgs-select">
-                    <option value="Ionchamber0">Ionchamber0 (I₀)</option>
-                    <option value="Ionchamber1">Ionchamber1 (I₁)</option>
-                    <option value="Ionchamber2">Ionchamber2 (I₂)</option>
-                  </select>
-                </div>
-              </div>
-              <div v-if="ionchamberDualInvalid" class="bgs-match-warning">
-                ⚠ {{ t('bgSubtract.ionDualInvalid') }}
-              </div>
-              <p class="bgs-ion-hint">{{ t('bgSubtract.ionFormulaHint') }}</p>
-            </template>
-
-            <!-- Ionchamber method selector / 电离室计算方法 -->
-            <div class="bgs-field">
-              <label class="bgs-label">{{ t('bgSubtract.ionchamberMethod') }}</label>
-              <select v-model="ionchamberMethod" class="bgs-select">
-                <option value="median">{{ t('bgSubtract.methodMedian') }}</option>
-                <option value="mean">{{ t('bgSubtract.methodMean') }}</option>
-                <option value="trimmed_mean">{{ t('bgSubtract.methodTrimmedMean') }}</option>
-              </select>
-            </div>
-
-            <!-- Match threshold slider / 匹配阈值滑块 -->
-            <div class="bgs-field">
-              <label class="bgs-label">
-                {{ t('bgSubtract.matchThreshold') }}: {{ minScore.toFixed(2) }}
-              </label>
-              <input
-                v-model.number="minScore"
-                type="range"
-                class="bgs-slider"
-                min="0"
-                max="1"
-                step="0.05"
-              />
-            </div>
-
-            <!-- Regex pattern / 正则表达式 -->
-            <div class="bgs-field">
-              <label class="bgs-label">{{ t('bgSubtract.matchRegex') }}</label>
-              <input
-                v-model="regexPattern"
-                type="text"
-                class="bgs-input"
-                :placeholder="t('bgSubtract.matchRegexHint')"
-              />
-            </div>
-
             <button
               type="button"
               class="bgs-btn"
-              :disabled="!canMatchIonchamber"
-              @click="handleMatchIonchamber"
+              :data-testid="testIds.bgIonPopoverTrigger"
+              @click="openIonPopover"
             >
-              {{ matchingIonchamber ? t('bgSubtract.matching') : t('bgSubtract.matchBtn') }}
+              {{ t('bgSubtract.ionPopoverOpen') }}
             </button>
-
-            <!-- Match results table / 匹配结果表 -->
-            <div v-if="ionchamberMatches.length > 0" class="bgs-match-table-wrap">
-              <!-- Warning if no background ionchamber provided / 如果没有提供背景电离室文件 -->
-              <div v-if="!bgIonchamberPath" class="bgs-match-warning">
-                ⚠ {{ t('bgSubtract.noBgIonchamberWarning') }}
-              </div>
-              <!-- Matched values were applied as per-file transmissions. /
-                   匹配值已作为逐文件透射率生效。 -->
-              <div
-                v-if="transmissionSource !== 'ionchamber' && matchedTransmissionCount > 0"
-                class="bgs-file-summary bgs-file-summary--muted"
-              >
-                {{ t('bgSubtract.ionchamberAppliedHint') }}
-              </div>
-              <table class="bgs-match-table">
-                <thead>
-                  <tr>
-                    <th>{{ t('bgSubtract.matchColFile') }}</th>
-                    <th>{{ t('bgSubtract.matchColIon') }}</th>
-                    <th>{{ t('bgSubtract.matchColScore') }}</th>
-                    <th>{{ t('bgSubtract.matchColTrans') }}</th>
-                    <th>{{ t('bgSubtract.matchColNote') }}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-for="m in ionchamberMatches" :key="m.data_file">
-                    <td :title="m.data_file">{{ extractFileName(m.data_file) }}</td>
-                    <td>{{ m.matched_ion ?? '—' }}</td>
-                    <td
-                      :class="{ 'bgs-warn-cell': typeof m.score === 'number' && m.score < 0.8 }"
-                      :title="m.method"
-                    >{{ typeof m.score === 'number' ? m.score.toFixed(3) : '—' }}</td>
-                    <td>{{ typeof m.transmission === 'number' ? (m.transmission * 100).toFixed(2) + '%' : '—' }}</td>
-                    <td :class="{ 'bgs-error-cell': m.error, 'bgs-warn-cell': !m.error && ionMatchWarn(m) }">{{ ionMatchNote(m) }}</td>
-                  </tr>
-                </tbody>
-              </table>
+            <div v-if="!bgIonchamberPath" class="bgs-match-warning">
+              ⚠ {{ t('bgSubtract.noBgIonchamberWarning') }}
             </div>
           </template>
+
+          <!-- One-line status summary / 一行状态摘要（浮窗关闭后在此反映结果） -->
+          <p v-if="transmissionSummaryText" class="bgs-file-summary">
+            {{ transmissionSummaryText }}
+          </p>
         </div>
 
         <!-- Transmission file import / 透过率文件导入 -->
@@ -449,100 +305,28 @@
           </template>
         </div>
 
-        <!-- Acquisition log ("计算文件") import / 采集日志（计算文件）导入 -->
+        <!-- Transmission log ("计算文件") popover / 透过率日志（计算文件）小浮窗 -->
+        <!-- Sidebar keeps only the entry point: title, one-line description,
+             the popover trigger and a match summary. The full matching UI
+             lives in the popover below (teleported to <body>).
+             / 侧栏只留入口：标题、一行说明、打开浮窗按钮与匹配摘要；完整
+             匹配界面在下方浮窗中（teleport 到 body）。 -->
         <div class="bgs-card">
           <h3 class="bgs-card-title">{{ t('bgSubtract.transLog') }}</h3>
-          <p
-            v-if="transmissionSource !== 'log' && logCt0Entries.length === 0"
-            class="bgs-file-summary bgs-file-summary--muted"
-          >
+          <p class="bgs-file-summary bgs-file-summary--muted">
             {{ t('bgSubtract.transLogHint') }}
           </p>
-          <template v-else>
-            <FileDialogButton
-              v-model="logCt0File"
-              mode="openFile"
-              :label="t('bgSubtract.transLogPick')"
-              :filters="logCt0Filters"
-              data-testid="bg-log-pick"
-            />
-            <p class="bgs-ion-formula">{{ t('bgSubtract.logFormula') }}</p>
-            <p class="bgs-ion-hint">{{ t('bgSubtract.logFormulaHint') }}</p>
-
-            <button
-              type="button"
-              class="bgs-btn"
-              :disabled="!canMatchLogCt0"
-              data-testid="bg-log-parse"
-              @click="handleParseLogCt0"
-            >
-              {{ matchingLogCt0 ? t('bgSubtract.matching') : t('bgSubtract.logParseBtn') }}
-            </button>
-
-            <template v-if="logCt0Entries.length > 0">
-              <!-- Blank (open-beam) reference / blank（开放光路）参考读数 -->
-              <div class="bgs-field">
-                <label class="bgs-label">{{ t('bgSubtract.logBlankRef') }}</label>
-                <select
-                  v-model.number="logCt0BlankIndex"
-                  class="bgs-select"
-                  data-testid="bg-log-blank"
-                >
-                  <option :value="null">—</option>
-                  <option v-for="(e, i) in logCt0Entries" :key="i" :value="i">
-                    {{ logEntryLabel(e) }}
-                  </option>
-                </select>
-                <p v-if="logCt0BlankIndex == null" class="bgs-match-warning">
-                  ⚠ {{ t('bgSubtract.logBlankRequired') }}
-                </p>
-              </div>
-
-              <!-- Editable pairing table / 可编辑配对表 -->
-              <div v-if="logCt0Matches.length > 0" class="bgs-match-table-wrap" data-testid="bg-log-match-table">
-                <table class="bgs-match-table">
-                  <thead>
-                    <tr>
-                      <th>{{ t('bgSubtract.matchColFile') }}</th>
-                      <th>{{ t('bgSubtract.logColEntry') }}</th>
-                      <th>{{ t('bgSubtract.logColCt0') }}</th>
-                      <th>{{ t('bgSubtract.transMatchColNote') }}</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="row in logCt0Matches" :key="row.data_file">
-                      <td :title="row.data_file">{{ extractFileName(row.data_file) }}</td>
-                      <td>
-                        <select
-                          class="bgs-select bgs-select--compact"
-                          :value="logCt0Assignment[row.data_file] ?? -1"
-                          data-testid="bg-log-assign"
-                          @change="onLogAssignment(row.data_file, $event)"
-                        >
-                          <option :value="-1">—</option>
-                          <option v-for="(e, i) in logCt0Entries" :key="i" :value="i">
-                            {{ logEntryLabel(e) }}
-                          </option>
-                        </select>
-                      </td>
-                      <td>{{ logRowCt0(row) }}</td>
-                      <td :title="logRowNote(row)">{{ logRowNote(row) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-
-              <button
-                type="button"
-                class="bgs-btn"
-                :disabled="!canApplyLogCt0"
-                data-testid="bg-log-apply"
-                @click="handleApplyLogCt0"
-              >
-                {{ applyingLogCt0 ? t('bgSubtract.matching') : t('bgSubtract.logApplyBtn') }}
-              </button>
-            </template>
-          </template>
+          <button
+            type="button"
+            class="bgs-btn"
+            :data-testid="testIds.bgTransPopoverTrigger"
+            @click="openTransLogPopover"
+          >
+            {{ t('bgSubtract.transLogOpen') }}
+          </button>
+          <p v-if="transLogSummaryText" class="bgs-file-summary" :data-testid="testIds.bgTransSummary">
+            {{ transLogSummaryText }}
+          </p>
         </div>
 
         <!-- Export settings / 导出设置 -->
@@ -770,6 +554,502 @@
         </div>
       </main>
     </div>
+
+    <!-- Transmission log popover ("计算文件", formats A/B) — teleported to
+         <body> so the narrow sidebar cannot clip it; closes on backdrop
+         click or Esc.
+         / 透过率日志（计算文件）小浮窗——teleport 到 body 避免被窄侧栏
+         裁切；点遮罩或 Esc 关闭。 -->
+    <Teleport to="body">
+      <div
+        v-if="transLogPopoverOpen"
+        class="bgs-popover-backdrop"
+        @click.self="closeTransLogPopover"
+      >
+        <div
+          ref="transLogPanelEl"
+          class="bgs-popover"
+          :data-testid="testIds.bgTransPopover"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
+          @keydown.esc="closeTransLogPopover"
+        >
+          <div class="bgs-popover-header">
+            <h3 class="bgs-popover-title">{{ t('bgSubtract.transLog') }}</h3>
+            <button
+              type="button"
+              class="bgs-popover-close"
+              title="Esc"
+              @click="closeTransLogPopover"
+            >✕</button>
+          </div>
+
+          <p class="bgs-ion-hint">{{ t('bgSubtract.transLogPopoverHint') }}</p>
+
+          <!-- a. Log file (FileReader, works on desktop & web) /
+               a. 日志文件（FileReader，桌面与 web 通用） -->
+          <div class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.transLogFileLabel') }}</label>
+            <input
+              ref="transLogFileInput"
+              type="file"
+              class="bgs-input bgs-input-file"
+              accept=".txt,.log,.text,.out"
+              :data-testid="testIds.bgTransLogFile"
+              @change="onTransLogFileSelected"
+            />
+            <p v-if="transLogFileName" class="bgs-file-summary">{{ transLogFileName }}</p>
+          </div>
+
+          <!-- b. Format / counter / reference position — changing any of
+               them re-runs the parse on the SAME in-memory log text.
+               / b. 格式 / 计数器 / 参考位置——任一变化都用同一份内存中的
+               日志文本重新调用解析。 -->
+          <div class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.transLogFormat') }}</label>
+            <select
+              v-model="transLogFormat"
+              class="bgs-select"
+              :data-testid="testIds.bgTransFormat"
+              :disabled="!transLogLogText || transLogParsing"
+              @change="requestTransLogParse(false)"
+            >
+              <option value="auto">{{ t('bgSubtract.transLogFmtAuto') }}</option>
+              <option value="A">{{ t('bgSubtract.transLogFmtA') }}</option>
+              <option value="B">{{ t('bgSubtract.transLogFmtB') }}</option>
+            </select>
+          </div>
+
+          <div v-if="transLogEntries.length > 0" class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.transLogCounter') }}</label>
+            <select
+              v-model="transLogCounter"
+              class="bgs-select"
+              :data-testid="testIds.bgTransCounter"
+              :disabled="transLogParsing"
+              @change="requestTransLogParse(false)"
+            >
+              <option v-for="c in transLogCounters" :key="c" :value="c">{{ c }}</option>
+            </select>
+          </div>
+
+          <div v-if="transLogEntries.length > 0" class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.transLogRefPosition') }}</label>
+            <select
+              v-model="transLogRefKey"
+              class="bgs-select"
+              :data-testid="testIds.bgTransRefPosition"
+              :disabled="transLogParsing"
+              @change="requestTransLogParse(false)"
+            >
+              <option value="">—</option>
+              <option v-for="e in transLogEntries" :key="entryKey(e)" :value="entryKey(e)">
+                {{ transLogEntryLabel(e) }}
+              </option>
+            </select>
+            <p v-if="!transLogRefKey" class="bgs-match-warning">
+              ⚠ {{ t('bgSubtract.transLogRefRequired') }}
+            </p>
+          </div>
+
+          <!-- c. Parser / data warnings / c. 解析与结果告警 -->
+          <div v-if="transLogWarnings.length > 0" class="bgs-match-warning">
+            <div v-for="(w, i) in transLogWarnings" :key="i">⚠ {{ w }}</div>
+          </div>
+
+          <!-- d. Match table: loaded sample files × parsed positions /
+               d. 匹配表：已载入样品文件 × 解析出的位置条目 -->
+          <div v-if="transLogEntries.length > 0" class="bgs-popover-table-wrap">
+            <div class="bgs-popover-toolbar">
+              <span class="bgs-file-summary" :data-testid="testIds.bgTransCount">
+                {{ t('bgSubtract.transLogSelectedCount', {
+                  count: transLogCheckedCount,
+                  max: TRANSMISSION_LOG_ROW_LIMIT,
+                }) }}
+              </span>
+              <button
+                type="button"
+                class="bgs-btn bgs-btn--compact"
+                :data-testid="testIds.bgTransAutofill"
+                @click="autofillTransLogByOrder"
+              >
+                {{ t('bgSubtract.transLogAutofill') }}
+              </button>
+            </div>
+            <table class="bgs-match-table">
+              <thead>
+                <tr>
+                  <th class="bgs-col-check">{{ t('bgSubtract.transLogColInclude') }}</th>
+                  <th>{{ t('bgSubtract.transLogColFile') }}</th>
+                  <th>{{ t('bgSubtract.transLogColPosition') }}</th>
+                  <th>{{ t('bgSubtract.transLogColTrans') }}</th>
+                  <th>{{ t('bgSubtract.transLogColManual') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="fp in transLogRows" :key="fp">
+                  <td class="bgs-col-check">
+                    <input
+                      type="checkbox"
+                      class="bgs-checkbox"
+                      :checked="transLogRowChecked[fp] ?? false"
+                      :disabled="(transLogRowChecked[fp] ?? false) === false
+                        && transLogCheckedCount >= TRANSMISSION_LOG_ROW_LIMIT"
+                      :title="transLogCheckedCount >= TRANSMISSION_LOG_ROW_LIMIT
+                        && (transLogRowChecked[fp] ?? false) === false
+                        ? t('bgSubtract.transLogSelectionLimit', { max: TRANSMISSION_LOG_ROW_LIMIT })
+                        : undefined"
+                      :data-testid="testIds.bgTransRowCheck"
+                      @change="onTransLogRowChecked(fp, $event)"
+                    />
+                  </td>
+                  <td :title="fp">{{ extractFileName(fp) }}</td>
+                  <td>
+                    <select
+                      class="bgs-select bgs-select--compact"
+                      :value="transLogRowAssign[fp] ?? ''"
+                      :data-testid="testIds.bgTransRowSelect"
+                      @change="onTransLogAssign(fp, $event)"
+                    >
+                      <option value="">{{ t('bgSubtract.transLogUnmatched') }}</option>
+                      <option v-for="e in transLogEntries" :key="entryKey(e)" :value="entryKey(e)">
+                        {{ transLogEntryLabel(e) }}
+                      </option>
+                    </select>
+                  </td>
+                  <td>
+                    <span v-if="transLogPreviewPct(fp) != null">
+                      {{ transLogPreviewPct(fp)!.toFixed(2) }}%
+                    </span>
+                    <span v-else-if="transLogRowAssign[fp]" class="bgs-error-cell">—</span>
+                    <span v-else>—</span>
+                  </td>
+                  <td>
+                    <input
+                      v-if="!transLogRowAssign[fp]"
+                      type="number"
+                      class="bgs-input bgs-input-tiny"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      placeholder="%"
+                      :value="transLogRowManual[fp] ?? ''"
+                      :data-testid="testIds.bgTransRowManual"
+                      @input="onTransLogManualInput(fp, $event)"
+                    />
+                    <span
+                      v-if="!transLogRowAssign[fp] && transLogManualInvalid(fp)"
+                      class="bgs-manual-invalid"
+                    >
+                      {{ t('bgSubtract.transLogManualInvalid') }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <p v-if="transLogRows.length > TRANSMISSION_LOG_ROW_LIMIT" class="bgs-ion-hint">
+              {{ t('bgSubtract.transLogSelectionLimit', { max: TRANSMISSION_LOG_ROW_LIMIT }) }}
+            </p>
+          </div>
+
+          <p v-if="transLogLogText && transLogEntries.length === 0 && !transLogParsing" class="bgs-match-warning">
+            ⚠ {{ t('bgSubtract.transLogNoEntries') }}
+          </p>
+
+          <!-- e. Apply: write checked rows into the per-file map /
+               e. 应用：把勾选行写入逐文件透过率映射 -->
+          <div class="bgs-popover-footer">
+            <button
+              type="button"
+              class="bgs-btn bgs-btn--primary"
+              :disabled="transLogCheckedCount === 0 || transLogParsing"
+              :data-testid="testIds.bgTransApply"
+              @click="applyTransLog"
+            >
+              {{ transLogParsing ? t('bgSubtract.matching') : t('bgSubtract.transLogApply') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Ionchamber matching popover — teleported to <body>, same shell as the
+         transmission-log popover (backdrop / ✕ / Esc). All controls and the
+         match-results table moved here from the sidebar; state and handlers
+         are unchanged.
+         / 电离室匹配小浮窗——teleport 到 body，与日志浮窗同款外壳（遮罩/
+         ✕/Esc）。全部控件与匹配结果表由侧栏搬入；状态与处理函数不变。 -->
+    <Teleport to="body">
+      <div
+        v-if="ionPopoverOpen"
+        class="bgs-popover-backdrop"
+        @click.self="closeIonPopover"
+      >
+        <div
+          ref="ionPanelEl"
+          class="bgs-popover"
+          :data-testid="testIds.bgIonPopover"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
+          @keydown.esc="closeIonPopover"
+        >
+          <div class="bgs-popover-header">
+            <h3 class="bgs-popover-title">{{ t('bgSubtract.transIonchamber') }}</h3>
+            <button
+              type="button"
+              class="bgs-popover-close"
+              title="Esc"
+              @click="closeIonPopover"
+            >✕</button>
+          </div>
+
+          <FileDialogButton
+            v-model="ionchamberFolder"
+            mode="openFolder"
+            :label="t('bgSubtract.ionchamberFolder')"
+          />
+
+          <!-- Background ionchamber file / 背景电离室文件 -->
+          <FileDialogButton
+            v-model="bgIonchamberPath"
+            mode="openFile"
+            :label="t('bgSubtract.bgIonchamberFile')"
+            :filters="[{ name: 'All Files', extensions: ['*'] }]"
+          />
+          <div v-if="!bgIonchamberPath" class="bgs-match-warning">
+            ⚠ {{ t('bgSubtract.noBgIonchamberWarning') }}
+          </div>
+
+          <!-- Ionchamber mode / 计算模式（单通道 or 前后通道） -->
+          <div class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.ionMode') }}</label>
+            <select v-model="ionchamberMode" class="bgs-select" data-testid="bg-ion-mode">
+              <option value="single">{{ t('bgSubtract.ionModeSingle') }}</option>
+              <option value="dual">{{ t('bgSubtract.ionModeDual') }}</option>
+            </select>
+          </div>
+
+          <!-- Ionchamber channel selector / 电离室通道选择（单通道） -->
+          <div v-if="ionchamberMode === 'single'" class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.ionchamberChannel') }}</label>
+            <select v-model="ionchamberChannel" class="bgs-select">
+              <option value="Ionchamber0">Ionchamber0 (I₀)</option>
+              <option value="Ionchamber1">Ionchamber1 (I₁)</option>
+              <option value="Ionchamber2">Ionchamber2 (I₂)</option>
+            </select>
+          </div>
+
+          <!-- Dual mode: before/after channel pairs / 前后通道模式 -->
+          <template v-else>
+            <p class="bgs-ion-formula">{{ t('bgSubtract.ionDualFormula') }}</p>
+            <div class="bgs-dual-grid">
+              <div class="bgs-field">
+                <label class="bgs-label">{{ t('bgSubtract.ionSampleBefore') }}</label>
+                <select v-model="ionSampleBefore" class="bgs-select">
+                  <option value="Ionchamber0">Ionchamber0 (I₀)</option>
+                  <option value="Ionchamber1">Ionchamber1 (I₁)</option>
+                  <option value="Ionchamber2">Ionchamber2 (I₂)</option>
+                </select>
+              </div>
+              <div class="bgs-field">
+                <label class="bgs-label">{{ t('bgSubtract.ionSampleAfter') }}</label>
+                <select v-model="ionSampleAfter" class="bgs-select">
+                  <option value="Ionchamber0">Ionchamber0 (I₀)</option>
+                  <option value="Ionchamber1">Ionchamber1 (I₁)</option>
+                  <option value="Ionchamber2">Ionchamber2 (I₂)</option>
+                </select>
+              </div>
+              <div class="bgs-field">
+                <label class="bgs-label">{{ t('bgSubtract.ionBgBefore') }}</label>
+                <select v-model="ionBgBefore" class="bgs-select">
+                  <option value="Ionchamber0">Ionchamber0 (I₀)</option>
+                  <option value="Ionchamber1">Ionchamber1 (I₁)</option>
+                  <option value="Ionchamber2">Ionchamber2 (I₂)</option>
+                </select>
+              </div>
+              <div class="bgs-field">
+                <label class="bgs-label">{{ t('bgSubtract.ionBgAfter') }}</label>
+                <select v-model="ionBgAfter" class="bgs-select">
+                  <option value="Ionchamber0">Ionchamber0 (I₀)</option>
+                  <option value="Ionchamber1">Ionchamber1 (I₁)</option>
+                  <option value="Ionchamber2">Ionchamber2 (I₂)</option>
+                </select>
+              </div>
+            </div>
+            <div v-if="ionchamberDualInvalid" class="bgs-match-warning">
+              ⚠ {{ t('bgSubtract.ionDualInvalid') }}
+            </div>
+            <p class="bgs-ion-hint">{{ t('bgSubtract.ionFormulaHint') }}</p>
+          </template>
+
+          <!-- Ionchamber method selector / 电离室计算方法 -->
+          <div class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.ionchamberMethod') }}</label>
+            <select v-model="ionchamberMethod" class="bgs-select">
+              <option value="median">{{ t('bgSubtract.methodMedian') }}</option>
+              <option value="mean">{{ t('bgSubtract.methodMean') }}</option>
+              <option value="trimmed_mean">{{ t('bgSubtract.methodTrimmedMean') }}</option>
+            </select>
+          </div>
+
+          <!-- Match threshold slider / 匹配阈值滑块 -->
+          <div class="bgs-field">
+            <label class="bgs-label">
+              {{ t('bgSubtract.matchThreshold') }}: {{ minScore.toFixed(2) }}
+            </label>
+            <input
+              v-model.number="minScore"
+              type="range"
+              class="bgs-slider"
+              min="0"
+              max="1"
+              step="0.05"
+            />
+          </div>
+
+          <!-- Regex pattern / 正则表达式 -->
+          <div class="bgs-field">
+            <label class="bgs-label">{{ t('bgSubtract.matchRegex') }}</label>
+            <input
+              v-model="regexPattern"
+              type="text"
+              class="bgs-input"
+              :placeholder="t('bgSubtract.matchRegexHint')"
+            />
+          </div>
+
+          <button
+            type="button"
+            class="bgs-btn"
+            :disabled="!canMatchIonchamber"
+            :data-testid="testIds.bgIonMatchBtn"
+            @click="handleMatchIonchamber"
+          >
+            {{ matchingIonchamber ? t('bgSubtract.matching') : t('bgSubtract.matchBtn') }}
+          </button>
+
+          <!-- Match results table / 匹配结果表（可滚动） -->
+          <div
+            v-if="ionchamberMatches.length > 0"
+            class="bgs-match-table-wrap"
+            :data-testid="testIds.bgIonResultTable"
+          >
+            <!-- Warning if no background ionchamber provided / 如果没有提供背景电离室文件 -->
+            <div v-if="!bgIonchamberPath" class="bgs-match-warning">
+              ⚠ {{ t('bgSubtract.noBgIonchamberWarning') }}
+            </div>
+            <table class="bgs-match-table">
+              <thead>
+                <tr>
+                  <th>{{ t('bgSubtract.matchColFile') }}</th>
+                  <th>{{ t('bgSubtract.matchColIon') }}</th>
+                  <th>{{ t('bgSubtract.matchColScore') }}</th>
+                  <th>{{ t('bgSubtract.matchColTrans') }}</th>
+                  <th>{{ t('bgSubtract.matchColNote') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="m in ionchamberMatches" :key="m.data_file">
+                  <td :title="m.data_file">{{ extractFileName(m.data_file) }}</td>
+                  <td>{{ m.matched_ion ?? '—' }}</td>
+                  <td
+                    :class="{ 'bgs-warn-cell': typeof m.score === 'number' && m.score < 0.8 }"
+                    :title="m.method"
+                  >{{ typeof m.score === 'number' ? m.score.toFixed(3) : '—' }}</td>
+                  <td>{{ typeof m.transmission === 'number' ? (m.transmission * 100).toFixed(2) + '%' : '—' }}</td>
+                  <td :class="{ 'bgs-error-cell': m.error, 'bgs-warn-cell': !m.error && ionMatchWarn(m) }">{{ ionMatchNote(m) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- Per-file transmission popover — one table for BOTH single and batch
+         modes; values written by the log / ionchamber matches are visible and
+         editable here. / 逐文件透过率小浮窗——单文件与批量模式共用一张表；
+         日志/电离室匹配写入的值在此可见可改。 -->
+    <Teleport to="body">
+      <div
+        v-if="perFilePopoverOpen"
+        class="bgs-popover-backdrop"
+        @click.self="closePerFilePopover"
+      >
+        <div
+          ref="perFilePanelEl"
+          class="bgs-popover"
+          :data-testid="testIds.bgPerFilePopover"
+          role="dialog"
+          aria-modal="true"
+          tabindex="-1"
+          @keydown.esc="closePerFilePopover"
+        >
+          <div class="bgs-popover-header">
+            <h3 class="bgs-popover-title">{{ t('bgSubtract.transPerFile') }}</h3>
+            <button
+              type="button"
+              class="bgs-popover-close"
+              title="Esc"
+              @click="closePerFilePopover"
+            >✕</button>
+          </div>
+
+          <div class="bgs-popover-toolbar">
+            <span class="bgs-file-summary">
+              {{ t('bgSubtract.perFileSetCount', {
+                set: perFileSetCount,
+                total: currentSamplePaths.length,
+              }) }}
+            </span>
+          </div>
+
+          <div v-if="currentSamplePaths.length > 0" class="bgs-match-table-wrap">
+            <table class="bgs-match-table">
+              <thead>
+                <tr>
+                  <th>{{ t('bgSubtract.matchColFile') }}</th>
+                  <th>{{ t('bgSubtract.perFileColTrans') }}</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="fp in currentSamplePaths" :key="fp">
+                  <td :title="fp">{{ extractFileName(fp) }}</td>
+                  <td>
+                    <NumberField
+                      :model-value="perFileTransmissions[fp] ?? null"
+                      class="bgs-input bgs-input-tiny"
+                      min="0"
+                      max="100"
+                      step="0.1"
+                      placeholder="%"
+                      :data-testid="testIds.bgPerFileInput"
+                      @update:model-value="(v) => { if (v != null) { perFileTransmissions[fp] = v; perFileAutoFilled.delete(fp) } }"
+                    />
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="bgs-file-summary bgs-file-summary--muted">
+            {{ t('bgSubtract.noFilesSelected') }}
+          </p>
+
+          <div class="bgs-popover-footer">
+            <button
+              type="button"
+              class="bgs-btn bgs-btn--primary"
+              :data-testid="testIds.bgPerFileDone"
+              @click="closePerFilePopover"
+            >
+              {{ t('bgSubtract.perFileDone') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </section>
 </template>
 
@@ -784,6 +1064,7 @@ import { useI18n } from 'vue-i18n'
 import { useToast } from '@/lib/toast'
 import { useTransport } from '@/lib/transport'
 import { clearWorkspace, reportWorkspace } from '@/lib/workspace-state'
+import { testIds } from '@/lib/testIds'
 import type { TaskBinaryPayload } from '@/lib/transport'
 import { createImportDropZone, extensionsFromFilters } from '@/lib/fileDrop'
 import { COLORMAP_PRESETS } from '@/lib/chart-utils'
@@ -821,29 +1102,31 @@ interface TransmissionFileMatch {
   note?: string
 }
 
-/** One "Pil Ct0" counter reading parsed from the beamline acquisition log
- *  ("计算文件", fixed format, 2026-11-06). / 从线站固定格式采集日志（计算文
- *  件）解析出的一条 Pil Ct0 计数读数。 */
-interface LogCt0Entry {
-  position: string
-  timestamp: string
-  ct0: number | null
-  source_file: string
+/** One position entry of the transmission log ("计算文件", formats A/B).
+ *  Fields arrive incrementally from the backend — every one is tolerated
+ *  missing (key falls back to the numeric position).
+ *  透过率日志（计算文件，A/B 两种格式）的一条位置条目。后端字段按渐进
+ *  方式补齐——每个字段都做缺失容错（key 缺失回退数字位置号）。 */
+interface TransLogEntry {
+  key?: string
+  position?: number | null
+  label?: string
+  counter_value?: number | null
+  transmission_pct?: number | null
+  timestamp?: string | null
+  data_file?: string | null
+  line?: number
 }
 
-/** One row of the log pairing table: a data file with its suggested Ct0
- *  reading (filename match first, log order flagged as a suggestion).
- *  日志配对表的一行：数据文件 + 建议配对的 Ct0 读数（文件名优先，日志顺序
- *  兜底并标注为建议）。 */
-interface LogCt0MatchRow {
-  data_file: string
-  position: string
-  ct0: number | null
-  timestamp: string
-  source_file: string
-  entry_index?: number | null
-  matched_by: 'filename' | 'order' | null
-  note?: string
+/** `data.parse` of transmission_log_parse. / transmission_log_parse 的
+ *  ``data.parse`` 返回段。 */
+interface TransLogParse {
+  format?: 'A' | 'B'
+  counters?: string[]
+  counter?: string | null
+  reference_position?: number | null
+  warnings?: string[]
+  positions?: TransLogEntry[]
 }
 
 interface BatchResult {
@@ -915,6 +1198,12 @@ const ionchamberMatches = ref<IonchamberMatch[]>([])
 const ionchamberBackfilled = ref(false)
 const manualTransmission = ref(100)
 const perFileTransmissions = ref<Record<string, number>>({})
+/** Paths whose perFileTransmissions value is still an untouched auto-filled
+ *  default (see applySampleFilePaths). Any explicit write removes the path
+ *  from this set so the coverage guard can tell a real value from a silent
+ *  fallback. / 仍为「未经明确写入的自动预填默认值」的路径；任何明确写入
+ *  都会把路径移出集合，让覆盖度守卫能区分真实赋值与静默回退。 */
+const perFileAutoFilled = ref(new Set<string>())
 const transmissionSource = ref<TransmissionSource>('manual')
 const matchingIonchamber = ref(false)
 const minScore = ref(0.4)
@@ -948,23 +1237,108 @@ const transmissionFileFilters = [
   { name: 'All Files', extensions: ['*'] },
 ]
 
-// === Acquisition log ("计算文件", Pil Ct0) / 采集日志（计算文件，Pil Ct0）===
+// === Transmission log popover ("计算文件", formats A/B) /
+// === 透过率日志浮窗（计算文件，A/B 两种格式）===
 
-const logCt0File = ref<string | null>(null)
-const logCt0Entries = ref<LogCt0Entry[]>([])
-const logCt0Matches = ref<LogCt0MatchRow[]>([])
-const matchingLogCt0 = ref(false)
-const applyingLogCt0 = ref(false)
-/** Chosen blank (open-beam) reference: index into logCt0Entries. / 选定的
- *  blank（开放光路）参考读数：logCt0Entries 的下标。 */
-const logCt0BlankIndex = ref<number | null>(null)
-/** User-adjusted pairing: data file → index into logCt0Entries. / 用户调整后
- *  的配对：数据文件 → logCt0Entries 下标（-1 = 不配对）。 */
-const logCt0Assignment = ref<Record<string, number>>({})
-const logCt0Filters = [
-  { name: 'Log Files', extensions: ['txt', 'log', 'text'] },
-  { name: 'All Files', extensions: ['*'] },
-]
+/** Per-round participation cap. / 单轮参与的文件数上限。 */
+const TRANSMISSION_LOG_ROW_LIMIT = 50
+
+const transLogPopoverOpen = ref(false)
+/** Raw log text — re-sent verbatim on counter/reference changes so the
+ *  backend never re-reads a file. / 日志原文——换计数器/参考位置时原样
+ *  重发，后端不重新读文件。 */
+const transLogLogText = ref('')
+const transLogFileName = ref('')
+const transLogParsing = ref(false)
+const transLogFormat = ref<'auto' | 'A' | 'B'>('auto')
+/** Selected counter ('' = backend default). / 选中的计数器（'' = 后端默认）。 */
+const transLogCounter = ref('')
+/** Entry key of the reference position ('' = none yet). / 参考位置的条目
+ *  键（'' = 尚未选择）。 */
+const transLogRefKey = ref('')
+const transLogParseData = ref<TransLogParse | null>(null)
+const transLogEntries = ref<TransLogEntry[]>([])
+const transLogTransmissions = ref<Record<string, number | null>>({})
+const transLogWarnings = ref<string[]>([])
+/** Per-file matching state keyed by sample path:
+ *  RowAssign → entry key ('' = unmatched), RowManual → manual % text,
+ *  RowChecked → participates in this round.
+ *  按样品路径存放的逐行匹配状态：RowAssign → 条目键（'' = 未匹配）、
+ *  RowManual → 手输百分比文本、RowChecked → 是否参与本轮。 */
+const transLogRowAssign = ref<Record<string, string>>({})
+const transLogRowManual = ref<Record<string, string>>({})
+const transLogRowChecked = ref<Record<string, boolean>>({})
+/** Paths this popover has written across ALL rounds — used to tell apart a
+ *  value it owns from one typed elsewhere. Accumulated across rounds (see
+ *  applyTransLog), never wholesale cleared. / 本浮窗历轮写入过的路径——用于
+ *  区分「本浮窗写入的值」与其它来源的值；跨轮累积，不做整体清空。 */
+const transLogAppliedPaths = ref<string[]>([])
+/** Hidden file input element (desktop & web share the FileReader path).
+ *  隐藏的文件输入元素（桌面与 web 共用 FileReader 路径）。 */
+const transLogFileInput = ref<HTMLInputElement | null>(null)
+/** Popover panel element — focused on open so Esc reaches the handler.
+ *  浮窗面板元素——打开时聚焦，让 Esc 能命中处理函数。 */
+const transLogPanelEl = ref<HTMLDivElement | null>(null)
+
+/** Global Esc closes the popover while it is open. / 浮窗打开期间全局 Esc
+ *  关闭浮窗。 */
+function onTransLogKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && transLogPopoverOpen.value) {
+    closeTransLogPopover()
+  }
+}
+
+// === Ionchamber & per-file popovers / 电离室与逐文件浮窗 ===
+
+const ionPopoverOpen = ref(false)
+const ionPanelEl = ref<HTMLDivElement | null>(null)
+const perFilePopoverOpen = ref(false)
+const perFilePanelEl = ref<HTMLDivElement | null>(null)
+
+function onIonKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && ionPopoverOpen.value) closeIonPopover()
+}
+
+/** Open the ionchamber popover (backdrop / ✕ / Esc share the log-popover
+ *  pattern). Only one popover is open at a time.
+ *  / 打开电离室浮窗（遮罩/✕/Esc 与日志浮窗同款），同一时刻只开一个浮窗。 */
+function openIonPopover(): void {
+  if (ionPopoverOpen.value) return
+  closeTransLogPopover()
+  closePerFilePopover()
+  ionPopoverOpen.value = true
+  window.addEventListener('keydown', onIonKeydown)
+  requestAnimationFrame(() => ionPanelEl.value?.focus())
+}
+
+function closeIonPopover(): void {
+  if (!ionPopoverOpen.value) return
+  ionPopoverOpen.value = false
+  window.removeEventListener('keydown', onIonKeydown)
+}
+
+function onPerFileKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && perFilePopoverOpen.value) closePerFilePopover()
+}
+
+/** Open the per-file popover. Bounded by the existing per-file cap: the
+ *  radio itself is disabled above PER_FILE_TRANSMISSION_LIMIT, so this is a
+ *  safety net only. / 打开逐文件浮窗；沿用既有上限（超限单选已禁用，此处
+ *  仅作兜底）。 */
+function openPerFilePopover(): void {
+  if (tooManyFilesForPerFile.value || perFilePopoverOpen.value) return
+  closeTransLogPopover()
+  closeIonPopover()
+  perFilePopoverOpen.value = true
+  window.addEventListener('keydown', onPerFileKeydown)
+  requestAnimationFrame(() => perFilePanelEl.value?.focus())
+}
+
+function closePerFilePopover(): void {
+  if (!perFilePopoverOpen.value) return
+  perFilePopoverOpen.value = false
+  window.removeEventListener('keydown', onPerFileKeydown)
+}
 
 // === Display settings / 显示设置 ===
 
@@ -1024,24 +1398,70 @@ const matchedTransmissionCount = computed(() =>
   ).length
 )
 
+/** Current sample files WITH a usable per-file transmission — the per-file
+ *  popover / sidebar headline. / 当前已有可用逐文件透过率的样品文件数——
+ *  逐文件浮窗与侧栏摘要使用。 */
+const perFileSetCount = computed(() =>
+  currentSamplePaths.value.filter(fp => {
+    const value = perFileTransmissions.value[fp]
+    return typeof value === 'number' && value > 0
+  }).length
+)
+
+/** Current sample files WITHOUT a usable per-file transmission — the
+ *  ionchamber sidebar summary. / 当前尚无可用逐文件透过率的样品文件数——
+ *  电离室侧栏摘要使用。 */
+const ionUncoveredCount = computed(() =>
+  currentSamplePaths.value.length - perFileSetCount.value
+)
+
+/** One-line sidebar summary: once ionchamber matches exist they dominate
+ *  (matched / uncovered), otherwise per-file shows set / total; file / log /
+ *  manual sources keep their own cards. / 侧栏单行摘要：有电离室匹配结果时
+ *  显示「已匹配 / 未覆盖」，否则逐文件显示「已设置 / 共」；透过率文件、
+ *  日志、手动来源仍由各自卡片/输入框表达。 */
+const transmissionSummaryText = computed<string>(() => {
+  if (currentSamplePaths.value.length === 0) return ''
+  if (transmissionSource.value === 'ionchamber' || ionchamberMatches.value.length > 0) {
+    return t('bgSubtract.ionSummary', {
+      matched: matchedTransmissionCount.value,
+      uncovered: ionUncoveredCount.value,
+    })
+  }
+  if (transmissionSource.value === 'per-file') {
+    return t('bgSubtract.perFileSetCount', {
+      set: perFileSetCount.value,
+      total: currentSamplePaths.value.length,
+    })
+  }
+  return ''
+})
+
 /** Files in the current selection with no ionchamber transmission after a
  *  backfill. They must not silently run at T=1.0. / 回填后仍无电离室透射率
  *  的文件——不得静默按 T=1.0 扣除。 */
 const ionchamberUncoveredCount = computed(() => {
   if (!ionchamberBackfilled.value) return 0
-  // Only the per-file/ionchamber paths consume the matched values; if the
-  // user deliberately switched to a manual global value that is an explicit
-  // choice, not a silent fallback. / 仅逐文件/电离室来源消费匹配值；用户
-  // 主动改为手动全局值属于明确选择，不算静默回退。
+  // Only the per-file/ionchamber/log/file paths consume the matched values;
+  // if the user deliberately switched to a manual global value that is an
+  // explicit choice, not a silent fallback. The log and file sources are
+  // included because their apply / transmission-file match also fills the
+  // per-file map (and the radio may stay on 'log' or 'file' when the file
+  // count exceeds PER_FILE_TRANSMISSION_LIMIT).
+  // / 仅逐文件/电离室/日志/文件来源消费匹配值；用户主动改为手动全局值属于
+  // 明确选择，不算静默回退。日志与透过率文件来源同样消费逐文件映射
+  // （文件数超上限时单选会停留在 'log'/'file'），故一并纳入守卫。
   if (
     transmissionSource.value !== 'ionchamber'
     && transmissionSource.value !== 'per-file'
+    && transmissionSource.value !== 'log'
+    && transmissionSource.value !== 'file'
   ) {
     return 0
   }
   // Count against the actual per-file map so a value the user typed in the
-  // file list also clears the blocker. / 以逐文件映射为准，用户在文件列表
-  // 手填的值同样能解除阻塞。
+  // per-file popover also clears the blocker. / 以逐文件映射为准，用户在
+  // 逐文件浮窗手填的值同样能解除阻塞。
   return currentSamplePaths.value.filter(fp => {
     const value = perFileTransmissions.value[fp]
     return !(typeof value === 'number' && value > 0)
@@ -1140,59 +1560,128 @@ const allTransmissionUnmatched = computed(() =>
   && transmissionMatches.value.every(m => typeof m.transmission !== 'number')
 )
 
-// === Log ("计算文件") matching computeds / 日志匹配计算属性 ===
+// === Transmission log popover computeds & helpers /
+// === 透过率日志浮窗的计算属性与辅助函数 ===
 
-/** Files present + a log file chosen. / 有数据文件且已选日志文件。 */
-const canMatchLogCt0 = computed(() => {
-  const hasFiles = mode.value === 'batch'
-    ? !!sampleFolder.value || batchFolderFiles.value.length > 0
-    : samplePaths.value.length > 0
-  return hasFiles && !!logCt0File.value && !matchingLogCt0.value
+/** Sample files currently loaded — the popover's match rows.
+ *  当前已载入的样品文件——浮窗匹配表的行。 */
+const transLogRows = computed<string[]>(() => currentSamplePaths.value)
+
+/** Stable entry key with the documented fallback. / 稳定条目键（含约定回退）。 */
+function entryKey(entry: TransLogEntry): string {
+  if (typeof entry.key === 'string' && entry.key !== '') return entry.key
+  return String(entry.position ?? '')
+}
+
+/** Available counters from the last parse. / 最近一次解析给出的计数器列表。 */
+const transLogCounters = computed<string[]>(() =>
+  transLogParseData.value?.counters ?? []
+)
+
+/** Checked row count for this round. / 本轮勾选的行数。 */
+const transLogCheckedCount = computed(() =>
+  transLogRows.value.filter(fp => transLogRowChecked.value[fp] === true).length
+)
+
+/** Card summary "matched N · unmatched M" — shown once a parse exists.
+ *  Both numbers come from the actual per-file map: matched = current sample
+ *  files that HAVE a per-file transmission, M = those that have none (the
+ *  same coverage the run guard enforces), not the per-round position
+ *  assignment state.
+ *  卡片摘要「已匹配 N · 未匹配 M」——解析完成后显示；两者均以实际逐文件
+ *  映射为准：matched = 当前已有逐文件透过率的样品文件，M = 尚无逐文件
+ *  透过率的数量（与执行守卫同一口径），而非单轮的位置指派状态。 */
+const transLogSummaryText = computed<string>(() => {
+  if (transLogEntries.value.length === 0 || transLogRows.value.length === 0) {
+    return ''
+  }
+  // "Matched" = files with an EXPLICIT per-file transmission; untouched
+  // auto-filled defaults do NOT count. / 「已匹配」= 有明确逐文件透过率的
+  // 文件；未经改动的预填默认值不计入。
+  const matched = transLogRows.value.filter(fp => hasExplicitTransmission(fp)).length
+  return t('bgSubtract.transLogSummary', {
+    matched,
+    unmatched: transLogRows.value.length - matched,
+  })
 })
 
-/** The blank reference must be picked and carry a positive reading; at least
- *  one pairing row must have a usable Ct0. / blank 参考必须已选且读数为正；
- *  至少一行配对有可用 Ct0。 */
-const canApplyLogCt0 = computed(() => {
-  if (logCt0Matches.value.length === 0 || applyingLogCt0.value) return false
-  const blank = logCt0BlankIndex.value != null
-    ? logCt0Entries.value[logCt0BlankIndex.value]
-    : null
-  if (!blank || typeof blank.ct0 !== 'number' || blank.ct0 <= 0) return false
-  return Object.entries(logCt0Assignment.value).some(([, idx]) =>
-    idx != null && idx >= 0
-    && typeof logCt0Entries.value[idx]?.ct0 === 'number')
-})
-
-/** Select-option label for one Ct0 entry. / 一条 Ct0 读数的下拉选项文案。 */
-function logEntryLabel(entry: LogCt0Entry): string {
-  const value = typeof entry.ct0 === 'number' ? formatSci(entry.ct0) : '—'
-  return `Position ${entry.position || '?'} · ${value}`
+/** Select-option / row label for one entry: 「位置 N · 计数 ·（时间）」;
+ *  non-numeric entries show their label instead of the position.
+ *  条目的下拉/行内文案：「位置 N · 计数 ·（时间）」；非数字条目显示其
+ *  标签。 */
+function transLogEntryLabel(entry: TransLogEntry): string {
+  const parts: string[] = []
+  if (typeof entry.label === 'string' && entry.label !== '') {
+    parts.push(entry.label)
+  } else if (typeof entry.position === 'number') {
+    parts.push(`${t('bgSubtract.transLogColPosition')} ${entry.position}`)
+  } else {
+    parts.push('—')
+  }
+  if (typeof entry.counter_value === 'number') {
+    parts.push(formatSci(entry.counter_value))
+  }
+  if (typeof entry.timestamp === 'string' && entry.timestamp !== '') {
+    parts.push(`(${entry.timestamp})`)
+  }
+  return parts.join(' · ')
 }
 
-/** Ct0 value of the row's CURRENTLY ASSIGNED entry (live with the dropdown).
- *  该行当前所选读数的 Ct0 值（随下拉即时变化）。 */
-function logRowCt0(row: LogCt0MatchRow): string {
-  const idx = logCt0Assignment.value[row.data_file]
-  const entry = idx != null && idx >= 0 ? logCt0Entries.value[idx] : null
-  if (!entry || typeof entry.ct0 !== 'number') return '—'
-  return formatSci(entry.ct0)
+/** Transmission preview (percent) of the row's CURRENTLY assigned entry —
+ *  read-only; null hides the number.
+ *  该行当前所指条目的透过率预览（百分比）——只读；null 时不显示数字。 */
+function transLogPreviewPct(fp: string): number | null {
+  const key = transLogRowAssign.value[fp]
+  if (!key) return null
+  const value = transLogTransmissions.value[key]
+  return typeof value === 'number' ? value : null
 }
 
-/** Note text for a pairing row. / 配对行的备注文案。 */
-function logRowNote(row: LogCt0MatchRow): string {
-  if (row.note) return row.note
-  if (row.matched_by === 'filename') return t('bgSubtract.logMatchByFilename')
-  if (row.matched_by === 'order') return t('bgSubtract.logMatchByOrder')
-  return t('bgSubtract.logNoMatch')
+/** Manual input validity: empty (untouched) is fine, anything else must be
+ *  a number within 0–100. / 手输有效性：留空（未填）允许；非空必须是
+ *  0–100 之间的数字。 */
+function transLogManualInvalid(fp: string): boolean {
+  const raw = transLogRowManual.value[fp]
+  if (raw == null || raw.trim() === '') return false
+  const value = Number(raw)
+  return !Number.isFinite(value) || value < 0 || value > 100
 }
 
-/** Dropdown change on a pairing row. / 配对行下拉变化。 */
-function onLogAssignment(dataFile: string, event: Event): void {
-  const value = Number((event.target as HTMLSelectElement).value)
-  logCt0Assignment.value = {
-    ...logCt0Assignment.value,
-    [dataFile]: Number.isFinite(value) ? value : -1,
+/** Row checkbox toggle (bounded by the per-round limit).
+ *  行勾选切换（受单轮上限约束）。 */
+function onTransLogRowChecked(fp: string, event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  if (checked && transLogCheckedCount.value >= TRANSMISSION_LOG_ROW_LIMIT) {
+    // Template already disables this case; guard again for safety.
+    // 模板已禁用该情形，这里再兜底一次。
+    ;(event.target as HTMLInputElement).checked = false
+    return
+  }
+  transLogRowChecked.value = { ...transLogRowChecked.value, [fp]: checked }
+}
+
+/** Position dropdown change — selecting a position CLEARS the manual value
+ *  (they are mutually exclusive sources for one row).
+ *  位置下拉变化——选中位置即清除手输值（两者对一行互斥）。 */
+function onTransLogAssign(fp: string, event: Event): void {
+  const key = (event.target as HTMLSelectElement).value
+  transLogRowAssign.value = { ...transLogRowAssign.value, [fp]: key }
+  if (key) {
+    const manual = { ...transLogRowManual.value }
+    delete manual[fp]
+    transLogRowManual.value = manual
+  }
+}
+
+/** Manual input change — typing a value CLEARS the position assignment.
+ *  手输变化——输入即清除位置指派。 */
+function onTransLogManualInput(fp: string, event: Event): void {
+  const raw = (event.target as HTMLInputElement).value
+  transLogRowManual.value = { ...transLogRowManual.value, [fp]: raw }
+  if (raw.trim() !== '') {
+    const assign = { ...transLogRowAssign.value }
+    delete assign[fp]
+    transLogRowAssign.value = assign
   }
 }
 
@@ -1365,10 +1854,35 @@ function getRenderSettingsParams(): Record<string, unknown> {
   return params
 }
 
+/** True only when the file has an EXPLICIT per-file transmission (a real
+ *  value, not an untouched auto-filled default). / 仅当文件有「明确」逐文件
+ *  透过率（真实赋值，而非未改动的自动预填默认值）时为真。 */
+function hasExplicitTransmission(fp: string): boolean {
+  const value = perFileTransmissions.value[fp]
+  return typeof value === 'number' && value > 0
+    && !perFileAutoFilled.value.has(fp)
+}
+
+/** After a match takes effect, drop the still-untouched auto-filled defaults
+ *  from the current sample files so the coverage guard lists them instead of
+ *  silently subtracting at T=1. / 匹配生效后，清除当前样品文件里仍未改动的
+ *  预填默认值，让覆盖度守卫把它们列出，而不是静默按 T=1 扣除。 */
+function dropUntouchedPrefills(): void {
+  for (const fp of currentSamplePaths.value) {
+    if (perFileAutoFilled.value.has(fp)) {
+      delete perFileTransmissions.value[fp]
+      perFileAutoFilled.value.delete(fp)
+    }
+  }
+}
+
 function removeSampleFile(index: number): void {
   const fp = samplePaths.value[index]
   samplePaths.value.splice(index, 1)
-  if (fp) delete perFileTransmissions.value[fp]
+  if (fp) {
+    delete perFileTransmissions.value[fp]
+    perFileAutoFilled.value.delete(fp)
+  }
   if (currentSampleIndex.value >= samplePaths.value.length) {
     currentSampleIndex.value = Math.max(0, samplePaths.value.length - 1)
   }
@@ -1378,18 +1892,33 @@ function removeSampleFile(index: number): void {
 
 /** Apply a batch of sample file paths honoring the replace/append import mode. */
 function applySampleFilePaths(paths: string[]): void {
+  let toPrefill: string[]
   if (importMode.value === 'append') {
     const existingSet = new Set(samplePaths.value)
     const newFiles = paths.filter(p => !existingSet.has(p))
     samplePaths.value = [...samplePaths.value, ...newFiles]
+    toPrefill = newFiles  // only genuinely new files get a default / 仅新文件预填
   } else {
     samplePaths.value = paths
     currentSampleIndex.value = 0
+    // Replace mode: keep per-file values and the auto-fill tracking set in
+    // sync with the new selection, so a stale default cannot later be
+    // mistaken for an explicit value. / replace 模式：同步逐文件值与集合，
+    // 避免过期默认值日后被误认为明确赋值。
+    const kept = new Set(paths)
+    for (const p of Object.keys(perFileTransmissions.value)) {
+      if (!kept.has(p)) delete perFileTransmissions.value[p]
+    }
+    for (const p of [...perFileAutoFilled.value]) {
+      if (!kept.has(p)) perFileAutoFilled.value.delete(p)
+    }
+    toPrefill = paths
   }
   // Initialize per-file transmission defaults / 初始化逐文件透射率默认值
-  for (const p of paths) {
+  for (const p of toPrefill) {
     if (perFileTransmissions.value[p] === undefined) {
       perFileTransmissions.value[p] = manualTransmission.value  // copy current manual value as default
+      perFileAutoFilled.value.add(p)  // 登记为未经明确写入的预填默认值
     }
   }
   // Load sample panel after file selection / 选择文件后加载样品面板
@@ -1509,6 +2038,7 @@ async function handleMatchIonchamber(): Promise<void> {
   // 清除上一次匹配回填的值，避免重新匹配后遗留过期透射率。
   for (const m of ionchamberMatches.value) {
     delete perFileTransmissions.value[m.data_file]
+    perFileAutoFilled.value.delete(m.data_file)
   }
   ionchamberBackfilled.value = false
   ionchamberMatches.value = []
@@ -1557,14 +2087,20 @@ async function handleMatchIonchamber(): Promise<void> {
           // 百分比保留 4 位小数（与透过率文件流程一致）。
           perFileTransmissions.value[m.data_file] =
             Math.round(m.transmission * 100 * 1e4) / 1e4
+          perFileAutoFilled.value.delete(m.data_file)  // 明确回填，注销预填登记
           matched += 1
         } else {
           delete perFileTransmissions.value[m.data_file]
+          perFileAutoFilled.value.delete(m.data_file)
           missing += 1
         }
       }
 
       if (matched > 0) {
+        // Drop untouched auto-filled defaults so the coverage guard lists the
+        // files this match did not cover. / 清除未改动的预填默认值，让覆盖度
+        // 守卫把本次未覆盖的文件列出。
+        dropUntouchedPrefills()
         ionchamberBackfilled.value = true
         if (!tooManyFilesForPerFile.value) {
           transmissionSource.value = 'per-file'
@@ -1659,7 +2195,14 @@ async function handleMatchTransmissionFile(): Promise<void> {
           // 会撑爆窄输入框（显示 "60.0E"）并带出测量根本没有的假精度。
           perFileTransmissions.value[m.data_file] =
             Math.round(m.transmission * 100 * 1e4) / 1e4
+          perFileAutoFilled.value.delete(m.data_file)  // 明确回填，注销预填登记
         }
+        // 与电离室/日志流程一致：先清除未改动的预填默认值，再激活覆盖度
+        // 守卫，让本次未覆盖的文件被列出并阻止执行（不静默按 T=1 扣除）。
+        // Same as the ionchamber/log flows: drop untouched auto-filled defaults
+        // then activate the coverage guard so uncovered files block the run.
+        dropUntouchedPrefills()
+        ionchamberBackfilled.value = true
         // Switch to per-file so the filled values are visible/editable — except
         // over the per-file limit (the radio is disabled there); 'file' already
         // resolves to the same per-file numbers downstream.
@@ -1711,111 +2254,231 @@ async function handleMatchTransmissionFile(): Promise<void> {
   }
 }
 
-// === Acquisition log ("计算文件") flow / 采集日志（计算文件）流程 ===
+// === Transmission log popover flow ("计算文件", formats A/B) /
+// === 透过率日志浮窗流程（计算文件，A/B 两种格式）===
 
 /**
- * Parse the fixed-format beamline log for the ordered "Pil Ct0" readings
- * (plus the blank open-beam reference) and get auto-matched suggestions —
- * filename first, log order as a flagged fallback. The pairing table stays
- * fully editable: the user can re-assign any row's reading and pick the
- * blank before applying (T = Ct0(file) / Ct0(blank), generally < 100%).
- * 解析线站固定格式日志中的有序 "Pil Ct0" 读数（含 blank 开放光路参考）并取
- * 回自动匹配建议——文件名优先，日志顺序兜底并标注。配对表完全可编辑：用户
- * 可改配任意行的读数、指定 blank 后再应用（T = Ct0(文件) / Ct0(blank)，一般
- * 小于 100%）。
+ * Open the popover and (re)build the per-row state from the CURRENT sample
+ * list: the first files WITHOUT an existing per-file transmission are
+ * checked (up to the per-round cap) and filename-consistent log entries seed
+ * the position assignments.
+ * 打开浮窗并按当前样品列表（重）建逐行状态：默认勾选前 N 个尚无逐文件
+ * 透过率的文件；data_file 文件名一致的日志条目作为位置指派种子。
  */
-async function handleParseLogCt0(): Promise<void> {
-  if (!canMatchLogCt0.value) return
+function openTransLogPopover(): void {
+  const checked: Record<string, boolean> = {}
+  let quota = TRANSMISSION_LOG_ROW_LIMIT
+  for (const fp of transLogRows.value) {
+    // Only files WITHOUT an explicit per-file transmission are pre-checked;
+    // untouched auto-filled defaults still need a match or manual entry.
+    // 仅默认勾选「尚无明确逐文件透过率」的文件；未改动的预填默认值仍需
+    // 匹配或手输。
+    if (!hasExplicitTransmission(fp) && quota > 0) {
+      checked[fp] = true
+      quota -= 1
+    } else {
+      checked[fp] = false
+    }
+  }
+  transLogRowChecked.value = checked
+  transLogRowManual.value = {}
+  seedAssignmentsFromDataFiles()
+  transLogPopoverOpen.value = true
+  // Global Esc listener as a safety net (the panel itself also handles Esc
+  // while focused). / 全局 Esc 监听兜底（面板聚焦时自身也会处理 Esc）。
+  window.addEventListener('keydown', onTransLogKeydown)
+  // Focus the panel so its Esc keydown works right away.
+  // 聚焦面板，让 Esc 键处理立即可用。
+  requestAnimationFrame(() => transLogPanelEl.value?.focus())
+}
 
-  matchingLogCt0.value = true
-  logCt0Entries.value = []
-  logCt0Matches.value = []
-  logCt0Assignment.value = {}
-  logCt0BlankIndex.value = null
+/** Close the popover (backdrop click / ✕ / Esc). 关闭浮窗（遮罩/✕/Esc）。 */
+function closeTransLogPopover(): void {
+  if (!transLogPopoverOpen.value) return
+  transLogPopoverOpen.value = false
+  window.removeEventListener('keydown', onTransLogKeydown)
+}
+
+/**
+ * Read the chosen log with FileReader — one code path for desktop and web —
+ * and parse it right away; re-selecting re-parses.
+ * 用 FileReader 读取所选日志（桌面与 web 共用该路径）并立即解析；重新
+ * 选择即重新解析。
+ */
+function onTransLogFileSelected(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  // Reset so the same file can be re-selected. / 重置以便可重复选择同一文件。
+  input.value = ''
+  if (!file) return
+  const reader = new FileReader()
+  reader.onload = () => {
+    transLogLogText.value = String(reader.result ?? '')
+    transLogFileName.value = file.name
+    transLogFormat.value = 'auto'
+    transLogCounter.value = ''
+    transLogRefKey.value = ''
+    transLogParseData.value = null
+    transLogEntries.value = []
+    transLogTransmissions.value = {}
+    transLogWarnings.value = []
+    transLogRowAssign.value = {}
+    transLogRowManual.value = {}
+    void requestTransLogParse(true)
+  }
+  reader.onerror = () => {
+    toast.push({
+      title: t('bgSubtract.errorTitle'),
+      message: `${t('bgSubtract.errorPrefix')}${file.name}`,
+      tone: 'error',
+    })
+  }
+  reader.readAsText(file)
+}
+
+/**
+ * Seed row assignments from the parsed entries: a data_file basename equal
+ * to a sample's basename maps that entry — nothing else is auto-assigned
+ * (manual matching is the whole point of this popover).
+ * 以解析条目的 data_file 文件名与样品一致为唯一自动指派来源；其余行留
+ * 「未匹配」（手动匹配正是这个浮窗的本意）。
+ */
+function seedAssignmentsFromDataFiles(): void {
+  const assign: Record<string, string> = {}
+  for (const fp of transLogRows.value) {
+    const base = extractFileName(fp).toLowerCase()
+    const hit = transLogEntries.value.find(
+      e =>
+        typeof e.data_file === 'string' &&
+        extractFileName(e.data_file).toLowerCase() === base
+    )
+    if (hit) assign[fp] = entryKey(hit)
+  }
+  transLogRowAssign.value = assign
+}
+
+/**
+ * Run `transmission_log_parse` on the in-memory log text. `resetDefaults`
+ * re-seeds counter / reference position from the backend answer (after a new
+ * file); otherwise the user's current choices are sent back so the backend
+ * recomputes `transmissions` without re-reading anything.
+ * 对内存中的日志文本执行 transmission_log_parse。resetDefaults=true 时按
+ * 后端答案重置计数器/参考位置（新文件解析后）；否则把用户当前选择原样
+ * 带回，后端据此重算 transmissions（不重读任何文件）。
+ */
+async function requestTransLogParse(resetDefaults: boolean): Promise<void> {
+  const logText = transLogLogText.value
+  if (!logText || transLogParsing.value) return
+
+  transLogParsing.value = true
+  const refEntry = transLogEntries.value.find(
+    e => entryKey(e) === transLogRefKey.value
+  )
+  const payload: Record<string, unknown> = {
+    action: 'transmission_log_parse',
+    log_text: logText,
+  }
+  if (transLogFormat.value !== 'auto') payload.format = transLogFormat.value
+  if (transLogCounter.value !== '') payload.counter = transLogCounter.value
+  if (refEntry) {
+    // Numeric position → number; legacy labelled references (e.g. "Position
+    // blank:") have no numeric position, so send their stable key instead —
+    // the backend resolves ref_position by key too.
+    // 数字位置直接传数字；旧版标签参考（如 "Position blank:"）没有数字位置，
+    // 改传稳定 key（后端同样支持按 key 指定参考）。
+    payload.ref_position = typeof refEntry.position === 'number'
+      ? refEntry.position
+      : entryKey(refEntry)
+  }
 
   try {
-    // Web batch mode has no folder path — send the selected files instead.
-    // web 批量模式没有文件夹路径——改发选中的文件列表。
-    const batchOnWeb = mode.value === 'batch' && !transport.isDesktop()
-    const response = await transport.submitTask('bg_subtract', {
-      action: 'log_ct0_parse',
-      log_file: logCt0File.value ?? undefined,
-      data_files: mode.value === 'single'
-        ? [...samplePaths.value]
-        : (batchOnWeb ? [...batchFolderFiles.value] : undefined),
-      sample_folder: mode.value === 'batch' && !batchOnWeb ? sampleFolder.value ?? undefined : undefined,
-    })
+    const response = await transport.submitTask('bg_subtract', payload)
 
-    const unsubResult = transport.onTaskResult(response.taskId, (payload) => {
-      const data = payload.data as {
-        entries?: LogCt0Entry[]
-        blank?: LogCt0Entry | null
-        matches?: LogCt0MatchRow[]
+    const unsubResult = transport.onTaskResult(response.taskId, (res) => {
+      transLogParsing.value = false
+      const data = res.data as {
+        status?: string
+        message?: string
+        parse?: TransLogParse
+        transmissions?: Record<string, number | null>
+        reference_key?: string | null
+        counter?: string | null
+        warnings?: string[]
+        count?: number
       }
-      const entries = Array.isArray(data.entries) ? data.entries : []
-      const matches = Array.isArray(data.matches) ? data.matches : []
-      logCt0Entries.value = entries
-      logCt0Matches.value = matches
-      matchingLogCt0.value = false
-
-      // Default blank: the entry the parser flagged as the open-beam reading.
-      // 默认 blank：解析器标记的开放光路条目。
-      const blankIdx = entries.findIndex(
-        e => typeof e.position === 'string' && /blank/i.test(e.position)
-      )
-      logCt0BlankIndex.value = blankIdx >= 0 ? blankIdx : null
-
-      // Seed the editable pairing from the suggestions (entry_index points
-      // back into entries). / 以建议初始化可编辑配对（entry_index 指回
-      // entries 数组）。
-      const assign: Record<string, number> = {}
-      for (const m of matches) {
-        if (typeof m.entry_index === 'number' && m.entry_index >= 0) {
-          assign[m.data_file] = m.entry_index
-        }
+      if (data.status === 'error') {
+        toast.push({
+          title: t('bgSubtract.errorTitle'),
+          message: data.message ?? t('bgSubtract.transLogNoEntries'),
+          tone: 'error',
+        })
+        unsubResult()
+        unsubError()
+        return
       }
-      logCt0Assignment.value = assign
+      transLogParseData.value = data.parse ?? null
+      // positions arrive incrementally — tolerate a missing array.
+      // positions 字段渐进补齐——缺失时容错为空数组。
+      transLogEntries.value = Array.isArray(data.parse?.positions)
+        ? (data.parse!.positions as TransLogEntry[])
+        : []
+      transLogTransmissions.value = data.transmissions ?? {}
+      transLogWarnings.value = [
+        ...(data.parse?.warnings ?? []),
+        ...(data.warnings ?? []),
+      ]
 
-      if (entries.length === 0) {
+      if (resetDefaults) {
+        transLogCounter.value =
+          typeof data.counter === 'string' && data.counter !== ''
+            ? data.counter
+            : ''
+        transLogRefKey.value =
+          typeof data.reference_key === 'string' ? data.reference_key : ''
+        seedAssignmentsFromDataFiles()
+      } else if (typeof data.counter === 'string' && data.counter !== '') {
+        // Echo the effective counter so the dropdown matches the result.
+        // 回显生效的计数器，使下拉与结果一致。
+        transLogCounter.value = data.counter
+      }
+
+      if (transLogEntries.value.length === 0) {
         toast.push({
           title: t('bgSubtract.transLog'),
-          message: t('bgSubtract.transFileNoMatch'),
-          tone: 'error',
+          message: t('bgSubtract.transLogNoEntries'),
+          tone: 'warning',
         })
       } else {
         toast.push({
           title: t('bgSubtract.transLog'),
-          message: t('bgSubtract.logParsed', {
-            count: entries.length,
-            matched: matches.filter(m => m.matched_by != null).length,
+          message: t('bgSubtract.transLogParsedToast', {
+            count:
+              typeof data.count === 'number'
+                ? data.count
+                : transLogEntries.value.length,
+            format: transLogParseData.value?.format ?? '?',
+            counter: data.counter ?? transLogCounter.value ?? '—',
           }),
           tone: 'success',
         })
-        if (blankIdx < 0) {
-          toast.push({
-            title: t('bgSubtract.transLog'),
-            message: t('bgSubtract.logBlankMissing'),
-            tone: 'warning',
-          })
-        }
       }
 
       unsubResult()
       unsubError()
     })
 
-    const unsubError = transport.onTaskError(response.taskId, (payload) => {
-      matchingLogCt0.value = false
+    const unsubError = transport.onTaskError(response.taskId, (res) => {
+      transLogParsing.value = false
       toast.push({
         title: t('bgSubtract.errorTitle'),
-        message: payload.error,
+        message: res.error,
         tone: 'error',
       })
       unsubResult()
       unsubError()
     })
   } catch (err) {
-    matchingLogCt0.value = false
+    transLogParsing.value = false
     toast.push({
       title: t('bgSubtract.errorTitle'),
       message: err instanceof Error ? err.message : String(err),
@@ -1825,103 +2488,151 @@ async function handleParseLogCt0(): Promise<void> {
 }
 
 /**
- * Apply the confirmed pairing: the backend computes T = ct0 / blank_ct0 per
- * row (validating positivity, flagging >100% in the note) and the values
- * land in the per-file map exactly like the transmission-file import.
- * 应用确认后的配对：后端逐行计算 T = ct0 / blank_ct0（校验正数、>100% 时在
- * note 中提示），数值与透过率文件导入一样落入逐文件映射。
+ * User-invoked bulk fill (explicit button only): filename-consistent entries
+ * map to their sample first, then the remaining rows take the remaining
+ * entries in ascending numeric position order. The fill is a suggestion —
+ * every row stays editable afterwards.
+ * 用户点击后才生效的批量填入：data_file 文件名与样品一致的条目优先对应，
+ * 其余行按位置号从小到大依次填入剩余条目。填入只是建议——之后每行仍可
+ * 逐个修改。
  */
-async function handleApplyLogCt0(): Promise<void> {
-  if (!canApplyLogCt0.value) return
-  const blankIdx = logCt0BlankIndex.value
-  const blankEntry = blankIdx != null ? logCt0Entries.value[blankIdx] : null
-  if (!blankEntry || typeof blankEntry.ct0 !== 'number') return
-
-  const assignments = logCt0Matches.value
-    .map(row => {
-      const idx = logCt0Assignment.value[row.data_file]
-      const entry = idx != null && idx >= 0 ? logCt0Entries.value[idx] : null
-      if (!entry || typeof entry.ct0 !== 'number') return null
-      return { data_file: row.data_file, ct0: entry.ct0, position: entry.position }
-    })
-    .filter((a): a is { data_file: string; ct0: number; position: string } => a != null)
-  if (assignments.length === 0) return
-
-  applyingLogCt0.value = true
-  try {
-    const response = await transport.submitTask('bg_subtract', {
-      action: 'log_ct0_transmission',
-      assignments,
-      blank_ct0: blankEntry.ct0,
-    })
-
-    const unsubResult = transport.onTaskResult(response.taskId, (payload) => {
-      const data = payload.data as {
-        matches?: { data_file: string; transmission: number | null; note?: string }[]
-      }
-      const matches = Array.isArray(data.matches) ? data.matches : []
-      const matched = matches.filter(
-        m => typeof m.transmission === 'number' && m.transmission > 0
-      )
-      applyingLogCt0.value = false
-
-      if (matched.length > 0) {
-        for (const m of matched) {
-          // Same 4-decimal percent rounding as the transmission-file flow —
-          // no false precision, no overflowing the narrow per-file input.
-          // 与透过率文件流程相同的 4 位小数百分比取整——不带假精度，也不
-          // 撑爆逐文件输入框。
-          perFileTransmissions.value[m.data_file] =
-            Math.round((m.transmission as number) * 100 * 1e4) / 1e4
-        }
-        if (!tooManyFilesForPerFile.value) {
-          transmissionSource.value = 'per-file'
-        }
-        const over = matches.filter(m =>
-          typeof m.transmission === 'number' && (m.transmission as number) > 1
-        ).length
-        toast.push({
-          title: t('bgSubtract.transLog'),
-          message: over > 0
-            ? t('bgSubtract.logAppliedOver', { matched: matched.length, over })
-            : t('bgSubtract.logApplied', { matched: matched.length }),
-          tone: 'success',
-        })
-        // Refresh the result preview — it depends on the transmission.
-        // 刷新结果预览——它依赖透射率。
-        if (resultPreviewUrl.value || state.value === 'done') {
-          loadResultPanel()
-        }
-      } else {
-        toast.push({
-          title: t('bgSubtract.transLog'),
-          message: t('bgSubtract.transFileNoMatch'),
-          tone: 'error',
-        })
-      }
-
-      unsubResult()
-      unsubError()
-    })
-
-    const unsubError = transport.onTaskError(response.taskId, (payload) => {
-      applyingLogCt0.value = false
-      toast.push({
-        title: t('bgSubtract.errorTitle'),
-        message: payload.error,
-        tone: 'error',
-      })
-      unsubResult()
-      unsubError()
-    })
-  } catch (err) {
-    applyingLogCt0.value = false
-    toast.push({
-      title: t('bgSubtract.errorTitle'),
-      message: err instanceof Error ? err.message : String(err),
-      tone: 'error',
-    })
+function autofillTransLogByOrder(): void {
+  // Numeric positions ascending; entries without a numeric position (labels
+  // such as "blank") sort last, keeping their parse order.
+  // 数字位置升序；无数字位置的条目（如 blank 标签）排最后，保持解析顺序。
+  const ordered = [...transLogEntries.value].sort((a, b) => {
+    const pa = typeof a.position === 'number' ? a.position : Number.POSITIVE_INFINITY
+    const pb = typeof b.position === 'number' ? b.position : Number.POSITIVE_INFINITY
+    return pa - pb
+  })
+  const used = new Set<string>()
+  const assign: Record<string, string> = {}
+  // 1) filename-consistent pairs first / 文件名一致优先
+  for (const fp of transLogRows.value) {
+    const base = extractFileName(fp).toLowerCase()
+    const hit = ordered.find(
+      e =>
+        !used.has(entryKey(e)) &&
+        typeof e.data_file === 'string' &&
+        extractFileName(e.data_file).toLowerCase() === base
+    )
+    if (hit) {
+      assign[fp] = entryKey(hit)
+      used.add(entryKey(hit))
+    }
   }
+  // 2) remaining rows take remaining entries in ascending order /
+  //    其余行按位置升序依次取剩余条目
+  let cursor = 0
+  for (const fp of transLogRows.value) {
+    if (assign[fp]) continue
+    while (cursor < ordered.length && used.has(entryKey(ordered[cursor]))) {
+      cursor += 1
+    }
+    if (cursor >= ordered.length) break
+    assign[fp] = entryKey(ordered[cursor])
+    used.add(entryKey(ordered[cursor]))
+  }
+  transLogRowAssign.value = assign
+  // A filled position supersedes the manual input. / 已填位置取代手输值。
+  transLogRowManual.value = {}
+}
+
+/**
+ * Apply this round: ONLY the rows checked in this round are touched; unchecked
+ * rows keep whatever they had (values written in earlier rounds survive).
+ * A checked row takes the matched transmission (position preview) or the
+ * manual value; a checked row with NEITHER clears a value that THIS popover
+ * wrote in an earlier round and counts as unmatched. Percentages keep 4
+ * decimals, exactly like the ionchamber / transmission-file backfills.
+ * 应用本轮：只处理本轮勾选的行；未勾选行一律不动（前几轮写入的值保留）。
+ * 勾选行取位置匹配值（预览）或手输值；两者皆无的勾选行清掉本浮窗早前
+ * 写入的值并计入「未匹配」。百分比与电离室/透过率文件回填一致，保留 4 位小数。
+ */
+function applyTransLog(): void {
+  let matched = 0
+  let manual = 0
+  let skipped = 0
+  const written: string[] = []
+  const processed: string[] = []
+  const previouslyApplied = new Set(transLogAppliedPaths.value)
+  for (const fp of transLogRows.value) {
+    if (transLogRowChecked.value[fp] !== true) continue
+    processed.push(fp)
+    let value: number | null = null
+    const preview = transLogPreviewPct(fp)
+    if (preview != null) {
+      value = preview
+      matched += 1
+    } else {
+      const raw = transLogRowManual.value[fp]
+      if (raw != null && raw.trim() !== '') {
+        const parsed = Number(raw)
+        if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 100) {
+          value = parsed
+          manual += 1
+        }
+      }
+    }
+    if (value == null) {
+      // Checked but neither matched nor manually filled: drop a value this
+      // popover wrote in an earlier round (if any) and count as unmatched.
+      // 本轮勾选但既无匹配也无手输：清掉本浮窗早前写入的值（若有）并计入
+      // 未匹配；其它来源写入的值与未勾选行完全不动。
+      if (previouslyApplied.has(fp)) {
+        delete perFileTransmissions.value[fp]
+        perFileAutoFilled.value.delete(fp)
+      }
+      skipped += 1
+      continue
+    }
+    // 4-decimal percent, no false precision. / 百分比 4 位小数，不带假精度。
+    perFileTransmissions.value[fp] = Math.round(value * 1e4) / 1e4
+    perFileAutoFilled.value.delete(fp)  // 明确写入，注销预填登记
+    written.push(fp)
+  }
+  // Accumulate across rounds: old set minus rows processed this round, union
+  // the rows written this round. Unchecked rows are never dropped, so a
+  // multi-round match (≤50 files per round) keeps every earlier value.
+  // 跨轮累积：旧集合减去本轮处理过的行，再并上本轮写入的行；未勾选行从不
+  // 清理，多轮匹配（单轮 ≤50 个文件）因此保留前几轮全部结果。
+  const processedSet = new Set(processed)
+  const accumulated = new Set(
+    transLogAppliedPaths.value.filter(fp => !processedSet.has(fp))
+  )
+  for (const fp of written) accumulated.add(fp)
+  transLogAppliedPaths.value = [...accumulated]
+
+  toast.push({
+    title: t('bgSubtract.transLog'),
+    message: t('bgSubtract.transLogAppliedToast', {
+      applied: written.length,
+      matched,
+      manual,
+      skipped,
+    }),
+    tone: written.length > 0 && skipped === 0 ? 'success' : 'warning',
+  })
+  if (written.length > 0) {
+    // Activate the existing coverage guard: files with no per-file
+    // transmission must be listed and block the run instead of silently
+    // borrowing the scalar/first-file transmission. First drop untouched
+    // auto-filled defaults so they cannot masquerade as covered files.
+    // 激活既有覆盖度守卫：没有逐文件透过率的文件会被列出并阻止执行，
+    // 绝不静默借用标量/首文件透过率。先清除未改动的预填默认值，避免它们
+    // 伪装成已覆盖文件。
+    dropUntouchedPrefills()
+    ionchamberBackfilled.value = true
+    if (!tooManyFilesForPerFile.value) {
+      transmissionSource.value = 'per-file'
+    }
+    // Refresh the result preview — it depends on the transmission.
+    // 刷新结果预览——它依赖透过率。
+    if (resultPreviewUrl.value || state.value === 'done') {
+      loadResultPanel()
+    }
+  }
+  transLogPopoverOpen.value = false
 }
 
 // === Preview / 预览 ===
@@ -2407,6 +3118,7 @@ onUnmounted(() => {
   if (samplePreviewUrl.value?.startsWith('blob:')) URL.revokeObjectURL(samplePreviewUrl.value)
   if (bgPreviewUrl.value?.startsWith('blob:')) URL.revokeObjectURL(bgPreviewUrl.value)
   if (resultPreviewUrl.value?.startsWith('blob:')) URL.revokeObjectURL(resultPreviewUrl.value)
+  window.removeEventListener('keydown', onTransLogKeydown)
   cleanupListeners()
   if (contrastDebounceTimer) clearTimeout(contrastDebounceTimer)
 })
@@ -3036,5 +3748,121 @@ onUnmounted(() => {
   .bgs-two-row {
     grid-template-columns: 1fr;
   }
+}
+
+/* Transmission log popover / 透过率日志小浮窗（teleport 到 <body>；scoped
+   数据属性对 teleport 内容同样生效，bgs- 前缀类名保持与页内样式隔离）。
+   The popover is teleported to <body>; scoped data attributes still apply to
+   teleported content, and the bgs- prefix keeps these rules namespaced. */
+.bgs-popover-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1000;
+}
+
+.bgs-popover {
+  width: min(760px, 94vw);
+  max-height: 86vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 16px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18);
+  outline: none;
+}
+
+.bgs-popover-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bgs-popover-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.bgs-popover-close {
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.9375rem;
+  cursor: pointer;
+  padding: 4px 6px;
+}
+
+.bgs-popover-close:hover {
+  color: var(--text-primary);
+}
+
+.bgs-popover-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bgs-popover-table-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bgs-popover-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.bgs-btn--compact {
+  padding: 5px 12px;
+  font-size: 0.75rem;
+}
+
+.bgs-btn--primary {
+  background: var(--color-primary, #1e40af);
+  border-color: var(--color-primary, #1e40af);
+  color: #fff;
+}
+
+.bgs-btn--primary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.bgs-input-file {
+  padding: 6px 8px;
+  font-size: 0.8125rem;
+}
+
+.bgs-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--color-primary, #1e40af);
+  cursor: pointer;
+}
+
+.bgs-col-check {
+  width: 48px;
+  text-align: center;
+}
+
+.bgs-manual-invalid {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.6875rem;
+  color: var(--color-danger, #b91c1c);
 }
 </style>
