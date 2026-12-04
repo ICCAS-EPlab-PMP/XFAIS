@@ -68,6 +68,9 @@
   --chart-fit: var(--primary, #1e40af);
   --chart-base: #d97706;
   --chart-resid: #94a3b8;
+  /* Live smoothing preview (data step): rose, 4.6:1 on the white plot —
+     distinct from data (slate), fit (blue) and baseline (amber). */
+  --chart-smooth: #db2777;
   --chart-cursor: rgba(30, 41, 59, 0.35);
 
   /* elevation */

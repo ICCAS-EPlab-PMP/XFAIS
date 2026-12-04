@@ -495,12 +495,65 @@ export function resetFitState(): void {
   runningJob.value = null
   preFitSnapshot = null
   pendingEvents = []
+  // Drop any pending post-placement refit together with the session.
+  // 清空会话时一并丢弃待触发的放峰补拟合。
+  if (addFitTimer !== null) {
+    clearTimeout(addFitTimer)
+    addFitTimer = null
+  }
+  addFitWaiting = false
   telemetry.iter = 0
   telemetry.chi2 = Number.NaN
   telemetry.r2 = Number.NaN
   telemetry.viol = 0
   telemetry.fnEval = 0
   telemetry.timeMs = 0
+}
+
+/**
+ * Refit after a peak is added on the fit / report chart steps (2026-11-25
+ * user request #4). Kept SEPARATE from the Adjust-Fit watcher: it runs once
+ * per placement burst (350 ms debounce), stays on the current step, and waits
+ * out an in-flight fit instead of piling onto it (pending flag + status watch).
+ * Never fires when no fit result exists yet or when Adjust-Fit already refits.
+ * 拟合/报告步图上放峰后的自动补拟合（2026-11-25 用户意见 4）。与 Adjust-Fit
+ * 侦听器相互独立：一次连续放峰只补一轮拟合（350ms 防抖），不切换步骤；正有
+ * 拟合在跑时先记 pending，等它结束后再跑。尚无拟合结果或 Adjust-Fit 已开启时
+ * 不触发，避免重复。
+ */
+let addFitTimer: ReturnType<typeof setTimeout> | null = null
+/** A scheduled refit is waiting for the currently running fit to settle. */
+let addFitWaiting = false
+
+watch(status, (s) => {
+  if (s !== 'idle' || !addFitWaiting) return
+  addFitWaiting = false
+  if (autoRefit.value || !lastResult.value) return
+  if (usePeaks().enabledPeaks.value.length > 0) void startFit({ auto: true })
+})
+
+export function scheduleFitAfterModelAdd(): void {
+  // Nothing fitted yet (first fit comes from the explicit 拟合 button) and
+  // Adjust-Fit owners the refit loop when it is on.
+  if (!lastResult.value || autoRefit.value) return
+  if (status.value === 'running') {
+    // A fit is in flight: run exactly one more after it settles.
+    // 正有拟合在跑：记 pending，等它结束后补一轮。
+    addFitWaiting = true
+    return
+  }
+  // Debounce: a burst of placements produces exactly ONE refit.
+  // 防抖：连续放峰只触发一次拟合。
+  if (addFitTimer !== null) clearTimeout(addFitTimer)
+  addFitTimer = setTimeout(() => {
+    addFitTimer = null
+    if (autoRefit.value || !lastResult.value) return
+    if (status.value === 'running') {
+      addFitWaiting = true
+      return
+    }
+    if (usePeaks().enabledPeaks.value.length > 0) void startFit({ auto: true })
+  }, 350)
 }
 
 export function useFit() {

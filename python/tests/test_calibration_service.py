@@ -884,6 +884,38 @@ def test_setup_rejects_unknown_calibrant(synthetic_edf: str):
     assert "NotACalibrant" in result["message"]
 
 
+def test_setup_rejects_calibrant_file_without_dspacings(synthetic_edf: str,
+                                                        tmp_path: Path):
+    """A calibrant FILE that exists but carries no d-spacing lines must fail
+    with OUR bilingual message, not pyFAI's raw exception. pyFAI ≥2026.9
+    raises its own English-only ``ValueError`` ("No valid reflections found
+    in calibrant file ...") at ``Calibrant(filename=...)`` construction time;
+    ``_resolve_calibrant`` must wrap it (older pyFAI constructs an empty
+    Calibrant, caught by the post-construction d-spacing check instead).
+    存在但无 d 间距的标样文件必须以我们自己的双语报错失败，而非 pyFAI 原始
+    异常。pyFAI ≥2026.9 在构造 ``Calibrant(filename=...)`` 时就抛纯英文
+    ValueError，_resolve_calibrant 须包一层换成双语报错（旧版 pyFAI 构造
+    出空标样，由构造后的 d 间距检查兜底）。"""
+    empty_calibrant = tmp_path / "no_dspacings.D"
+    empty_calibrant.write_text(
+        "# header comment but no d-spacing rows follow\n",
+        encoding="ascii",
+    )
+    result = _run({
+        "action": "setup",
+        "filePath": synthetic_edf,
+        "calibrantFile": str(empty_calibrant),
+        "pixelSizeUm": PIXEL_UM,
+        "wavelengthA": WAVELENGTH_A,
+        "distGuessMm": DIST_MM,
+    })
+    assert result["status"] == "error"
+    message = result["message"]
+    # Our bilingual phrasing, not pyFAI's raw text. / 我们的双语措辞，非 pyFAI 原文。
+    assert "no d-spacings" in message or "不含 d 间距" in message
+    assert "No valid reflections" not in message
+
+
 def test_refine_before_peaks_returns_error(synthetic_edf: str):
     setup = _ok(_run({
         "action": "setup",

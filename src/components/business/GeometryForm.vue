@@ -40,6 +40,7 @@
       />
       <RemotePickerButton
         mode="files"
+        :multiple="false"
         :extensions="['poni']"
         @picked="paths => paths[0] && onPoniPathChange(paths[0])"
       />

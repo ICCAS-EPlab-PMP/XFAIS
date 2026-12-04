@@ -76,6 +76,7 @@
         <!-- 桌面：从远端数据服务器取图（SFTP→临时目录）；web 下自动置灰走上传 -->
         <RemotePickerButton
           mode="files"
+          :multiple="false"
           :extensions="['edf', 'tif', 'tiff', 'h5', 'hdf5', 'cbf']"
           @picked="paths => paths[0] && onRemoteImage(paths[0])"
         />
@@ -347,6 +348,7 @@
     />
     <RemotePickerButton
       mode="files"
+      :multiple="false"
       :extensions="['poni']"
       @picked="paths => paths[0] && emit('seed', paths[0])"
     />

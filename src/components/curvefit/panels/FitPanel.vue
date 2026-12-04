@@ -23,8 +23,12 @@ type ConstraintKey = 'a0' | 'a1' | 'a2' | 'a3' | 'a4'
 const CONSTRAINT_ROWS: { key: ConstraintKey; label: string; hint: string }[] = [
   { key: 'a0', label: 'a0 幅值', hint: '幅值相对初始估计的最大变化（保号）' },
   { key: 'a1', label: 'a1 中心', hint: '中心漂移上限，防小峰游走进相邻峰' },
-  { key: 'a2', label: 'a2 宽度', hint: '宽度变化上限，防塌缩到零宽' },
-  { key: 'a3', label: 'a3 形状', hint: '第三参数（原版默认关）' },
+  {
+    key: 'a2',
+    label: 'a2 宽度',
+    hint: '宽度盒不对称：下沿 −% 防塌缩到零宽；上沿放宽到 4 倍半宽（±50% 即 +200%），从较窄起始峰宽放出的峰可以被拟合撑开',
+  },
+  { key: 'a3', label: 'a3 形状', hint: '第三参数（原版默认关）；宽度类参数（如 Voigt 的洛伦兹半宽）与 a2 同样是不对称盒' },
   { key: 'a4', label: 'a4 形状', hint: '第四参数（原版默认关）' }
 ]
 

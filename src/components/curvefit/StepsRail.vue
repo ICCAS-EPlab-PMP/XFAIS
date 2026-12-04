@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * Vertical workflow rail: 数据 → 基线 → 放峰 → 拟合 → 报告 → 聚合物.
+ * Vertical workflow rail: 数据 → 基线 → 放峰 → 拟合 → 报告 → 批量拟合 → 聚合物.
  * Steps before data exists are visually locked.
  */
 import { computed } from 'vue'
@@ -19,6 +19,7 @@ const stepIcons: Record<StepId, string> = {
   peaks: 'peak',
   fit: 'fit',
   report: 'report',
+  batch: 'wave',
   polymer: 'chart',
 }
 

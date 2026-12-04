@@ -1,19 +1,22 @@
 <script setup lang="ts">
 /**
  * Top toolbar: import / demo / smooth / auto-detect / fit / stop / abort /
- * undo / redo / export. Dialogs are mounted from here.
+ * undo / redo / export.
+ *
+ * 2026-11-25: 平滑 and 批量拟合 no longer open modal dialogs — they jump to
+ * their inline homes (the 数据 step's smoothing section with its live chart
+ * preview, and the 批量拟合 step).
  */
 import { computed, ref } from 'vue'
 import AppIcon from './AppIcon.vue'
 import Dropdown, { type MenuItem } from './Dropdown.vue'
-import SmoothDialog from './SmoothDialog.vue'
 import DetectDialog from './DetectDialog.vue'
-import BatchDialog from './BatchDialog.vue'
 import type { SmoothMethod } from '@/lib/pwcore/shared/types'
 import { platform } from '@/lib/curvefit/platform/platform'
 import { useSpectrum } from '@/lib/curvefit/stores/spectrum'
 import { useFit, startFit, stopFit, abortFit } from '@/lib/curvefit/stores/fit'
 import { usePeaks } from '@/lib/curvefit/stores/peaks'
+import { openSmooth } from '@/lib/curvefit/stores/smooth-work'
 import { canRedo, canUndo, redo, undo } from '@/lib/curvefit/stores/undo'
 import { pushToast } from '@/lib/curvefit/stores/toast'
 import { useUi } from '@/lib/curvefit/stores/ui'
@@ -28,17 +31,14 @@ const ui = useUi()
 
 const fitRunning = computed(() => fit.status.value === 'running')
 
-const smoothMethod = ref<SmoothMethod | null>(null)
 const detectMethod = ref<'residual' | 'deriv2' | null>(null)
-/** 批量拟合对话框（v0.3.4）：以当前峰模型为模板逐条拟合其余曲线。 */
-const batchOpen = ref(false)
 
 const demoItems: MenuItem[] = DEMO_LABELS.map((d) => ({ id: d.id, label: d.label }))
 
 const smoothItems: MenuItem[] = [
-  { id: 'sg', label: 'Savitzky-Golay…', hint: '窗口+阶数' },
-  { id: 'movavg', label: '移动平均…', hint: '窗口' },
-  { id: 'fftLowpass', label: 'FFT 低通…', hint: '截止频率' },
+  { id: 'sg', label: 'Savitzky-Golay…', hint: '窗口+阶数 · 图上实时预览' },
+  { id: 'movavg', label: '移动平均…', hint: '窗口 · 图上实时预览' },
+  { id: 'fftLowpass', label: 'FFT 低通…', hint: '截止频率 · 图上实时预览' },
 ]
 
 const detectItems: MenuItem[] = [
@@ -55,11 +55,13 @@ const exportItems: MenuItem[] = [
 ]
 
 function onSmooth(id: string): void {
-  if (!sp.ready.value) {
-    pushToast('warn', '没有数据：请先导入数据')
-    return
-  }
-  smoothMethod.value = id as SmoothMethod
+  // Jumps to the 数据 step and starts the live preview there (the store
+  // checks for data itself).
+  openSmooth(id as SmoothMethod)
+}
+
+function onBatch(): void {
+  ui.step.value = 'batch'
 }
 
 function onDetect(id: string): void {
@@ -147,10 +149,10 @@ function onRedo(): void {
     <Dropdown label="自动寻峰" :items="detectItems" :disabled="!sp.ready.value" @select="onDetect" />
     <button
       class="btn"
-      :disabled="!sp.ready.value"
-      title="以当前峰模型为模板，批量拟合其余导入的曲线（峰位小幅移动、背景与数据窗口同当前）"
+      :class="{ 'is-current': ui.step.value === 'batch' }"
+      title="打开「以当前为基准批量拟合」步骤：以当前曲线为基准，两种模式逐条拟合其余导入的曲线"
       data-ai-id="curvefit:batch-open"
-      @click="batchOpen = true"
+      @click="onBatch"
     >
       <AppIcon name="data" :size="14" />批量拟合
     </button>
@@ -181,9 +183,7 @@ function onRedo(): void {
 
     <Dropdown label="导出" :items="exportItems" align="right" @select="onExport" />
 
-    <SmoothDialog v-if="smoothMethod" :method="smoothMethod" @close="smoothMethod = null" />
     <DetectDialog v-if="detectMethod" :method="detectMethod" @close="detectMethod = null" />
-    <BatchDialog v-if="batchOpen" @close="batchOpen = false" />
   </div>
 </template>
 
@@ -220,5 +220,11 @@ function onRedo(): void {
 }
 .spring {
   flex: 1;
+}
+/* The toolbar button that leads to the 批量拟合 step, while that step is on. */
+.btn.is-current {
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+  color: var(--accent);
 }
 </style>

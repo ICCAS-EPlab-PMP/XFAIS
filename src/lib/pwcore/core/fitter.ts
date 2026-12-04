@@ -168,6 +168,15 @@ export interface FitterInput {
 
 const MU_MULT = 3e2
 const CBRT_EPS = 6.055454452393343e-6
+/**
+ * A free parameter whose data normal-equation diagonal is at or below this
+ * fraction of the largest one has a Jacobian column made of round-off (the
+ * model does not respond to it to first order) and is frozen for the step.
+ * 1e-14 = a derivative amplitude 1e-7 x the dominant one; genuine columns
+ * stay many orders above it (a peak 1e-3 x as tall as the biggest one sits
+ * near 1e-11).
+ */
+const INSENSITIVE_REL = 1e-14
 
 function clip(v: number, lo: number, hi: number): number {
   if (v < lo) return lo
@@ -485,6 +494,14 @@ export function levenbergMarquardt(
   let prevObjective = Number.NaN
   let stable = 0
   let lambda = 1e-3
+  /**
+   * Numerically insensitive free parameters of the CURRENT iteration. A
+   * parameter whose Jacobian column is round-off noise (data normal-equation
+   * diagonal below INSENSITIVE_REL x the largest one) gets no step.
+   * 数值上不敏感的自由参数（雅可比列是舍入噪声）本轮不给步长。
+   */
+  const dataDiag = new Float64Array(k)
+  const frozenCol = new Uint8Array(k)
 
   for (let iter = 1; iter <= Math.max(1, opts.maxIter); iter += 1) {
     const ctlTop = checkControl(control)
@@ -604,6 +621,25 @@ export function levenbergMarquardt(
     let penOld = 0
     gradAug.set(grad)
     for (let a = 0; a < k; a += 1) dampDiag[a] = normal[a * k + a]
+    // Frozen columns: see the declaration above.
+    // WHY (2026-11-25, measured): a Voigt at its pure Lorentzian limit has
+    // sigma = 1e-12, and the model depends on sigma only to second order, so
+    // its Jacobian column is pure round-off (diagonal 2.6e-6 against 8.7e6 for
+    // the Lorentz width). The noise gradient then asks for sigma steps of
+    // +1730 / +7360, every trial is rejected until lambda reaches 1e11, and
+    // the fit "converges" by the 5-stable-digit rule at R2 0.992 instead of
+    // 0.99996 — while NONE of the other parameters could move either. Dropping
+    // the dead column from the solve lets the rest take their normal step.
+    // 退化宽度键（纯洛伦兹极限的 sigma）的雅可比列是纯舍入噪声，其噪声梯度会
+    // 索要巨大的步长，拖垮整个 LM 步；把这种“死列”从方程中剔除。
+    let maxDataDiag = 0
+    for (let a = 0; a < k; a += 1) {
+      dataDiag[a] = dampDiag[a]
+      if (dataDiag[a] > maxDataDiag) maxDataDiag = dataDiag[a]
+    }
+    for (let a = 0; a < k; a += 1) {
+      frozenCol[a] = maxDataDiag > 0 && dataDiag[a] <= maxDataDiag * INSENSITIVE_REL ? 1 : 0
+    }
     if (soft) {
       let chi2Data = 0
       for (let i = 0; i < m; i += 1) {
@@ -622,6 +658,8 @@ export function levenbergMarquardt(
         if (v < soft.lower[j]) dist = soft.lower[j] - v
         else if (v > soft.upper[j]) dist = v - soft.upper[j]
         if (dist > 0) {
+          // Outside its box the hinge alone is a well-conditioned pull back in.
+          frozenCol[a] = 0
           penOld += mu * (dist / s) * (dist / s)
           gradAug[a] += mu * penGradFull[j]
           const diagAdd = (2 * mu) / (s * s)
@@ -638,12 +676,20 @@ export function levenbergMarquardt(
     let sseNew = sseOld
     for (let attempt = 0; attempt < 24; attempt += 1) {
       aTmp.set(normal)
+      // Frozen parameters: identity row/column with a zero right-hand side, so
+      // the solve returns exactly 0 for them and they couple to nothing else.
+      for (let a = 0; a < k; a += 1) {
+        if (!frozenCol[a]) continue
+        aTmp.fill(0, a * k, a * k + k)
+        for (let b = 0; b < k; b += 1) aTmp[b * k + a] = 0
+        aTmp[a * k + a] = 1
+      }
       for (let a = 0; a < k; a += 1) {
         const d = dampDiag[a]
         aTmp[a * k + a] += lambda * (d > 0 ? d : 1e-12)
       }
       // Solve A d = -grad(F); the right-hand side is the descent direction.
-      for (let a = 0; a < k; a += 1) bTmp[a] = -gradAug[a]
+      for (let a = 0; a < k; a += 1) bTmp[a] = frozenCol[a] ? 0 : -gradAug[a]
       const step = solveLinear(aTmp, bTmp, k)
       if (!step) {
         lambda *= 10

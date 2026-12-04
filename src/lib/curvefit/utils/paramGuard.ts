@@ -86,7 +86,14 @@ export function widthKeysOfSpec(spec: PeakSpec): string[] {
   return widthKeysOf(spec.fn)
 }
 
-/** Clamp one width value into the data-resolvable range. */
+/**
+ * Clamp ONE width value into the data-resolvable range. NOTE (2026-11-25):
+ * this is a per-key clamp and therefore only meaningful for single-width peak
+ * functions — for Voigt/GMG-style multi-width peaks judge the EFFECTIVE FWHM
+ * instead (see repairPeakParams / fwhmFloorOf); currently no caller.
+ * 单键宽度钳制：只对单宽度峰形有意义；多宽度峰形必须按有效 FWHM 判定。
+ * 目前无调用方。
+ */
 export function clampWidth(value: number, ctx: GuardContext): number {
   const minW = minMeaningfulWidth(ctx)
   const maxW = Math.max(ctx.span * 1e3, minW)
@@ -94,10 +101,48 @@ export function clampWidth(value: number, ctx: GuardContext): number {
   return Math.min(Math.max(value, minW), maxW)
 }
 
+/**
+ * FWHM of a Gaussian at σ = one width unit: 2√(2 ln 2) ≈ 2.3548. The
+ * data-resolvable FWHM floor is this factor × minMeaningfulWidth(ctx).
+ * 高斯 σ = 1 个宽度单位时的 FWHM 系数；有效峰宽下限 = 该系数 × 数据可分辨宽度。
+ */
+export const FWHM_FLOOR_SIGMAS = 2.3548
+
+/** Effective-FWHM floor the sampled data can resolve. */
+export function fwhmFloorOf(ctx: GuardContext): number {
+  return FWHM_FLOOR_SIGMAS * minMeaningfulWidth(ctx)
+}
+
+/**
+ * Effective FWHM of one peak from its half-max crossings; NaN when the model
+ * has no measurable bell (dip/flat peak, or crossings outside the search
+ * window). Judging widths by this — never by a single width key — is what
+ * keeps a fitted Voigt's legal near-zero secondary key (γ = 1e-12, pure
+ * Gaussian limit) from being "repaired" into a wider peak.
+ * 用有效 FWHM（而非单个宽度键）判断峰宽：拟合后的 Voigt 合法地带有近零的次级
+ * 宽度键（γ=1e-12，纯高斯极限），逐键判断会把它“修正”回宽峰。
+ */
+export function fwhmOf(fn: PeakFnId, p: ParamValues): number {
+  const g = measurePeakGeometry(fn, p)
+  if (g.leftHalfX === null || g.rightHalfX === null) return Number.NaN
+  const f = g.rightHalfX - g.leftHalfX
+  return Number.isFinite(f) && f > 0 ? f : Number.NaN
+}
+
 export interface ParamRepair {
   key: string
   from: number
   to: number
+  /**
+   * Which guard tripped: 'floor' = one non-finite / non-positive width key
+   * clamped to its registry minimum (a legal pure-Gaussian / pure-Lorentzian
+   * limit — NOT a user-visible correction); 'fwhm' = the peak's EFFECTIVE
+   * FWHM was outside the data-resolvable range and the width keys were
+   * rescaled / reseeded. UI toasts fire only for 'fwhm'.
+   * via='floor' 仅是把非正宽度键钳到注册表下限（合法的纯高斯/纯洛伦兹极限形状，
+   * 不提示）；via='fwhm' 才是有效峰宽超出数据可分辨范围、需要提示的修正。
+   */
+  via?: 'floor' | 'fwhm'
 }
 
 function clampNum(v: number, lo: number, hi: number): number {
@@ -181,27 +226,24 @@ export function repairPeakParams(
         repairs.push({ key, from: v, to: ctx.xMid })
       }
     } else if (widthLike) {
-      if (!Number.isFinite(v) || v < minW || v > maxW) {
-        let to: number
-        if (Number.isFinite(v) && v > maxW) {
-          // A width far larger than the data range makes the model constant
-          // over the window (zero gradient again) — reseed from the data.
-          // 宽度远大于数据范围会让模型在窗口内成为常数（同样零梯度）——按数据重估。
-          to =
-            (seedWidth !== null
-              ? widthParamForFwhm(spec, key, seedWidth, clampNum(ctx.span / 20, minW, maxW))
-              : null) ?? Math.max(ctx.span / 20, minW)
-        } else {
-          // Seed from the data-measured FWHM converted into this parameter's
-          // own scale, so the ±50 % soft box brackets the real peak again.
-          // 用数据实测 FWHM 换算到该参数自身的量纲，使 ±50% 软约束盒重新包住真峰。
-          to =
-            (seedWidth !== null
-              ? widthParamForFwhm(spec, key, seedWidth, clampNum(ctx.span / 20, minW, maxW))
-              : null) ?? seedW
+      // Per-key repair is now ONLY the non-finite / non-positive case: clamp
+      // the key to its registry minimum. For a Voigt that is the pure-Gaussian
+      // (σ) or pure-Lorentzian (γ) limit — a LEGAL converged shape, so this
+      // repair is silent ('floor'). Whether the peak as a whole is resolvable
+      // is decided by the EFFECTIVE FWHM pass below; a single small but
+      // positive key (γ = 1e-12 next to a real σ) must never be touched —
+      // the old per-key `v < minW` reset silently widened fitted peaks right
+      // before the next fit (2026-11-25 user report: 「Voigt 拟合后无法把峰调窄」).
+      // 逐键修正只保留「非有限/非正」一种：钳到注册表下限（Voigt 的纯高斯/纯洛伦兹
+      // 极限，合法形状，静默）。峰整体是否可分辨交给下面的有效 FWHM 判定；单个很小
+      // 但为正的键绝不能动——旧的逐键 v<minW 重置会在下一次拟合前悄悄把已拟合的
+      // 峰改宽（2026-11-25 用户反馈：「Voigt 拟合后无法把峰调窄」）。
+      if (!Number.isFinite(v) || v <= 0) {
+        const to = pm.min ?? 1e-12
+        if (to !== v) {
+          spec.p[key] = to
+          repairs.push({ key, from: v, to, via: 'floor' })
         }
-        spec.p[key] = clampNum(to, minW, maxW)
-        repairs.push({ key, from: v, to: spec.p[key] })
       }
     } else if (!Number.isFinite(v)) {
       const to = typeof pm.init === 'number' ? pm.init : 0
@@ -219,6 +261,66 @@ export function repairPeakParams(
       spec.p[key] = out
     }
   }
+
+  // ---- effective-FWHM pass (a2/secondary widths judged as ONE width) ----
+  const wKeys: string[] = []
+  for (const pm of meta.params) {
+    if (pm.key === 'a0' || pm.key === 'a1') continue
+    if (pm.key === 'a2' || pm.init === 'autoWidth') wKeys.push(pm.key)
+  }
+  if (wKeys.length === 0) return repairs
+  const g = measurePeakGeometry(spec.fn, spec.p)
+  const fwhmFloor = fwhmFloorOf(ctx)
+  const reseedKey = (key: string): void => {
+    // Seed from the data-measured FWHM converted into this parameter's own
+    // scale, so the ±50 % soft box brackets the real peak again.
+    // 用数据实测 FWHM 换算到该参数自身的量纲，使 ±50% 软约束盒重新包住真峰。
+    const v = spec.p[key]
+    const to =
+      (seedWidth !== null
+        ? widthParamForFwhm(spec, key, seedWidth, clampNum(ctx.span / 20, minW, maxW))
+        : null) ?? seedW
+    if (to !== v) {
+      spec.p[key] = to
+      repairs.push({ key, from: v, to, via: 'fwhm' })
+    }
+  }
+  if (!(g.height > 0)) {
+    // Dip / flat peak: half-max geometry is meaningless. Judge per key the old
+    // way — only an absurd magnitude (wider than the data range × 1e3, model
+    // constant over the window) is reseeded; positive in-range keys stay.
+    // 倒峰/平台：半高几何无意义。回退逐键判断——只有超出行度上界的荒谬宽度才重估。
+    for (const key of wKeys) {
+      const v = spec.p[key]
+      if (Number.isFinite(v) && v > maxW) reseedKey(key)
+    }
+    return repairs
+  }
+  const fwhm = g.leftHalfX !== null && g.rightHalfX !== null ? g.rightHalfX - g.leftHalfX : Number.NaN
+  const tooWide = Number.isFinite(fwhm) && fwhm > ctx.span * 1e3
+  if (Number.isFinite(fwhm) && fwhm > 0 && !tooWide) {
+    if (fwhm >= fwhmFloor) return repairs
+    // (c) too narrow to be resolved: grow ALL width keys by the same factor —
+    // the Gaussian/Lorentzian mix of the current shape is preserved.
+    // (c) 有效峰宽低于数据可分辨下限：全部宽度类键按同比例放大（保持高斯/洛伦兹配比）。
+    const factor = fwhmFloor / fwhm
+    for (const key of wKeys) {
+      const pm = meta.params.find((q) => q.key === key)
+      const v = spec.p[key]
+      let to = v * factor
+      if (pm?.min !== null && to < (pm?.min ?? 0)) to = pm?.min ?? to
+      if (pm?.max !== null && to > (pm?.max ?? Number.POSITIVE_INFINITY)) to = pm?.max as number
+      if (to !== v) {
+        spec.p[key] = to
+        repairs.push({ key, from: v, to, via: 'fwhm' })
+      }
+    }
+    return repairs
+  }
+  // (b) half-max crossings missing / (c) FWHM unmeasurable or absurdly wide:
+  // fall back to the data-seeded per-key logic.
+  // (b) 半高交点缺失 / (c) FWHM 不可测或超宽：回退到按数据播种的逐键逻辑。
+  for (const key of wKeys) reseedKey(key)
   return repairs
 }
 

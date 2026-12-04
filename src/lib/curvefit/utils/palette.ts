@@ -34,6 +34,8 @@ export interface ChartPalette {
   fit: string
   base: string
   resid: string
+  /** Live smoothing preview line (data step). */
+  smooth: string
   cursor: string
   danger: string
   success: string
@@ -54,6 +56,7 @@ export function readChartPalette(): ChartPalette {
     fit: v('--chart-fit', '#4cc2ff'),
     base: v('--chart-base', '#ffb454'),
     resid: v('--chart-resid', '#7f8ea3'),
+    smooth: v('--chart-smooth', '#db2777'),
     cursor: v('--chart-cursor', 'rgba(230,235,242,0.35)'),
     danger: v('--danger', '#ff5c7a'),
     success: v('--success', '#3dd68c'),

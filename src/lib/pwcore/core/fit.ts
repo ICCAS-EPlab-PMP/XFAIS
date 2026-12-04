@@ -97,6 +97,39 @@ function sanitize(
 
 const CONSTRAINT_KEYS = ['a0', 'a1', 'a2', 'a3', 'a4'] as const
 
+/**
+ * How far the UPPER edge of a width parameter's soft box opens, in units of
+ * the box half width: ±50 % becomes [p0 − 50 %, p0 + 2500 %] for a2 and every
+ * secondary width — i.e. the upper edge only guards against runaway widths.
+ * See the soft-box block in runFitSync for why it must NOT be small.
+ */
+const WIDTH_BOX_TOP_GAIN = 50
+
+/**
+ * A width-like seed below this fraction of the x span is "unresolvable"; when
+ * it is also < 1/10 of the peak's surviving width it is not boxed at all.
+ * See buildSoftBox.
+ */
+const WIDTH_BOX_SKIP = 1e-3
+
+/**
+ * A free width-like parameter below this fraction of the x span takes part in
+ * the degenerate-width line probe (see runFitSync, "Degenerate width escape").
+ */
+const WIDTH_DEGENERATE = 1e-4
+
+/** Probe values, as a fraction of the peak's surviving width. */
+const WIDTH_PROBE_FRACTIONS = [0.15, 0.4]
+
+/** Relative weighted-SSE decrease a probe candidate must achieve to be kept. */
+const WIDTH_PROBE_GAIN = 1e-9
+
+/**
+ * Minimum characteristic scale of a width-like parameter for the numerical
+ * Jacobian, as a fraction of the x span (the step itself is CBRT_EPS x it).
+ */
+const WIDTH_JACOBIAN_FALLBACK = 1e-4
+
 function normalizeConstraintSpec(
   spec: ConstraintSpec | undefined,
   fallback: ConstraintSpec
@@ -135,7 +168,8 @@ function clampOptions(o: FitOptions): FitOptions {
     fitExtent,
     xMin: o.xMin === null || !Number.isFinite(o.xMin) ? null : o.xMin,
     xMax: o.xMax === null || !Number.isFinite(o.xMax) ? null : o.xMax,
-    constraints: normalizeConstraints(o.constraints)
+    constraints: normalizeConstraints(o.constraints),
+    nonNegativeAmplitude: o.nonNegativeAmplitude === true
   }
 }
 
@@ -298,7 +332,12 @@ export function runFitSync(req: FitRequest, hooks: FitRunHooks = {}): FitOutcome
       indices.push(fullValues.length)
       owners.push({ kind: 'peak', group: peakLayouts.length, local: j })
       fullValues.push(value)
-      lower.push(pm.min === null ? -Number.MAX_VALUE : pm.min)
+      // Amplitude is signed by default (dip peaks are legitimate). Batch refits
+      // of one template over many curves opt into a hard a0 ≥ 0 bound: a peak
+      // that is absent in some curve would otherwise fold over into a negative.
+      // 峰高默认可正可负（倒峰合法）；批量拟合可选开启 a0 ≥ 0 硬下界。
+      const ampFloor = j === 0 && opts.nonNegativeAmplitude ? Math.max(pm.min ?? 0, 0) : pm.min
+      lower.push(ampFloor === null ? -Number.MAX_VALUE : ampFloor)
       upper.push(pm.max === null ? Number.MAX_VALUE : pm.max)
       fixed.push(pk.locked[key] === true ? 1 : 0)
     }
@@ -349,44 +388,100 @@ export function runFitSync(req: FitRequest, hooks: FitRunHooks = {}): FitOutcome
   // Built-In Peak Fn Constraints: soft percent boxes around p0
   // ------------------------------------------------------------------
   // Constraint percentages apply to peak parameters only (baseline
-  // parameters are never constrained). The box is anchored to the sanitized
-  // initial value of this FitRequest — after a drag, that is the dragged
-  // position, exactly like "peaks stay close to where placed".
-  const softLower = new Float64Array(nParam)
-  const softUpper = new Float64Array(nParam)
-  const softScale = new Float64Array(nParam)
-  softLower.fill(Number.NEGATIVE_INFINITY)
-  softUpper.fill(Number.POSITIVE_INFINITY)
-  let hasSoftBox = false
-  for (const layout of peakLayouts) {
-    for (let j = 0; j < layout.n; j += 1) {
-      const key = layout.keys[j]
-      if (
-        key !== 'a0' &&
-        key !== 'a1' &&
-        key !== 'a2' &&
-        key !== 'a3' &&
-        key !== 'a4'
-      ) {
-        continue
+  // parameters are never constrained). The box is anchored to the parameter
+  // vector handed in — the sanitized request values on the first pass, the
+  // post-fit vector on the degenerate-width retry (runFitSync below). It is
+  // built by a closure so the retry can re-anchor it without re-deriving the
+  // whole layout.
+  /** Per peak layout: is each positional parameter width-like (a2 and every secondary width)? */
+  const widthLikeOf = peakLayouts.map((layout) =>
+    layout.keys.map(
+      (key, j) => key === 'a2' || PEAK_FN_MAP.get(layout.fn)?.params[j]?.init === 'autoWidth',
+    ),
+  )
+  const buildSoftBox = (anchor: Float64Array): SoftBoxConstraint | null => {
+    const softLower = new Float64Array(nParam)
+    const softUpper = new Float64Array(nParam)
+    const softScale = new Float64Array(nParam)
+    softLower.fill(Number.NEGATIVE_INFINITY)
+    softUpper.fill(Number.POSITIVE_INFINITY)
+    let hasSoftBox = false
+    for (let li = 0; li < peakLayouts.length; li += 1) {
+      const layout = peakLayouts[li]
+      const widthLike = widthLikeOf[li]
+      for (let j = 0; j < layout.n; j += 1) {
+        const key = layout.keys[j]
+        if (
+          key !== 'a0' &&
+          key !== 'a1' &&
+          key !== 'a2' &&
+          key !== 'a3' &&
+          key !== 'a4'
+        ) {
+          continue
+        }
+        const spec = opts.constraints[key as keyof PeakConstraints]
+        if (!spec.enabled) continue
+        const idx = layout.indices[j]
+        const p0 = anchor[idx]
+        if (widthLike[j] && p0 < span * WIDTH_BOX_SKIP) {
+          // A width the data cannot resolve next to a sibling width that
+          // dominates the peak (the Voigt's sigma at its pure-Lorentzian
+          // limit, next to the Lorentz width): its box is far narrower than
+          // anything visible, and the hinge then acts as a wall 1000x stiffer
+          // than the data term — every Gauss-Newton step that merely brushes
+          // it is rejected until lambda ~ 1e5, and the whole fit stalls
+          // (measured: R2 0.9924 after 10 iterations against 0.99995).
+          // 多宽度峰里可忽略的宽度种子不套盒：盒子比数据可分辨的尺度还窄，铰链
+          // 会变成一面比数据项硬 1000 倍的墙，把整个拟合卡死。
+          let sibling = 0
+          for (let jj = 0; jj < layout.n; jj += 1) {
+            if (jj !== j && widthLike[jj]) sibling = Math.max(sibling, anchor[layout.indices[jj]])
+          }
+          if (p0 < 0.1 * sibling) continue
+        }
+        const half = Math.abs(p0) * (spec.pct / 100)
+        const cLo = Math.max(p0 - half, lower[idx])
+        let cHi = p0 + half
+        if (widthLike[j]) {
+          // Width parameters: the box keeps its LOWER edge (that is the one the
+          // manual's constraint protects — "防塌缩到零宽") but opens the upper
+          // edge to WIDTH_BOX_TOP_GAIN × the half width, which leaves it merely
+          // an anti-explosion guard.
+          //
+          // WHY (2026-11-25, measured): placed peaks start from a deliberately
+          // NARROW common FWHM now, so the box is anchored on a seed far below
+          // the true width and ANY binding upper edge corrupts the fit:
+          //  • symmetric ±50 % (upper = 1.5× seed): three Gaussians of FWHM
+          //    1.2 / 0.8 / 1.5 seeded at 0.72 fitted 8–24 % narrow (R² 0.9915);
+          //  • upper = 3× seed (gain 4): with the app defaults (Voigt, Lorentz
+          //    width unconstrained) the capped Gaussian sigma is compensated by
+          //    the free Lorentz width — 2 of 3 peaks came out Lorentzian-tailed
+          //    with FWHM 1.113 / 0.758 / 1.354 against 1.2 / 0.8 / 1.5
+          //    (R² 0.9956). That is the "Voigt 拟合出较宽峰" report;
+          //  • gain 50 (upper = 26× seed): the edge no longer binds for any
+          //    resolvable peak; R² ≥ 0.9995, widths within 2 %.
+          // 宽度参数的软约束盒保留下沿（手册约束真正要防的是“塌缩到零宽”），上沿
+          // 放宽到半宽的 WIDTH_BOX_TOP_GAIN 倍，仅作失控保护。现在放峰统一从较窄的
+          // FWHM 起步，种子远小于真实峰宽，上沿一旦顶住就会拉偏最优解：对称 ±50%
+          // 峰宽偏窄 8–24%；上沿 = 3× 种子时（增益 4）Voigt 的自由洛伦兹宽度会去
+          // 补偿被压住的高斯 sigma，峰变成宽尾（即「Voigt 拟合出较宽峰」）。
+          cHi = p0 + half * WIDTH_BOX_TOP_GAIN
+        }
+        cHi = Math.min(cHi, upper[idx])
+        if (!(cHi >= cLo)) continue
+        softLower[idx] = cLo
+        softUpper[idx] = cHi
+        // Hinge scale: the DISTANCE side (unchanged stiffness below), not the
+        // (now wider) half box — for every other parameter both are the same.
+        softScale[idx] = widthLike[j]
+          ? Math.max(Math.min(p0 - cLo, cHi - p0), 1e-12)
+          : Math.max((cHi - cLo) * 0.5, 1e-12)
+        hasSoftBox = true
       }
-      const spec = opts.constraints[key as keyof PeakConstraints]
-      if (!spec.enabled) continue
-      const idx = layout.indices[j]
-      const p0 = initial[idx]
-      const half = Math.abs(p0) * (spec.pct / 100)
-      const cLo = Math.max(p0 - half, lower[idx])
-      const cHi = Math.min(p0 + half, upper[idx])
-      if (!(cHi >= cLo)) continue
-      softLower[idx] = cLo
-      softUpper[idx] = cHi
-      softScale[idx] = Math.max((cHi - cLo) * 0.5, 1e-12)
-      hasSoftBox = true
     }
+    return hasSoftBox ? { lower: softLower, upper: softUpper, scale: softScale } : null
   }
-  const softBox: SoftBoxConstraint | null = hasSoftBox
-    ? { lower: softLower, upper: softUpper, scale: softScale }
-    : null
 
   const freeOrder: number[] = []
   for (let i = 0; i < nParam; i += 1) if (fixedMask[i] === 0) freeOrder.push(i)
@@ -476,6 +571,85 @@ export function runFitSync(req: FitRequest, hooks: FitRunHooks = {}): FitOutcome
     for (let i = 0; i < m; i += 1) out[i] = sy[i] - model[i]
   }
 
+  /** Weighted sum of squared residuals of the full model at a full parameter vector. */
+  const probeOut = new Float64Array(m)
+  const sseAt = (pVec: Float64Array): number => {
+    residualFn(pVec, probeOut)
+    let s = 0
+    for (let i = 0; i < m; i += 1) {
+      const r = probeOut[i] * sw[i]
+      s += r * r
+    }
+    return s
+  }
+
+  // ------------------------------------------------------------------
+  // Degenerate width escape (closure — runs before the fit AND once after it)
+  // ------------------------------------------------------------------
+  // A width-like parameter at the registry floor is the pure Lorentzian
+  // (sigma -> 0) or pure Gaussian (gamma -> 0) limit of a convolution-shaped
+  // peak. The model then depends on it only to SECOND order, so a Gauss-Newton
+  // step can never grow it — its Jacobian column is round-off (the fitter
+  // freezes such columns, see INSENSITIVE_REL). A template whose Voigt sigma
+  // collapsed on the reference curve would therefore stay Lorentzian on every
+  // curve it is refitted on, ~19 % narrow on Gaussian data (measured). The
+  // linear model is blind to that direction; a two-point line probe is not:
+  // try the degenerate width at a fraction of the peak's surviving width and
+  // keep it only when it lowers the weighted SSE. For a truly Lorentzian peak
+  // both candidates raise the SSE and nothing changes.
+  //
+  // The probe must ALSO run AFTER the fit (2026-11-25): at fit start the
+  // residual can be dominated by a NEIGHBOURING mismatched peak, so the probe
+  // on a Lorentz-ref template fitted to Gaussian data rejected the growth, the
+  // LM then pushed sigma to the floor and froze it there — final R2 0.9912,
+  // widths 19 % narrow (suite scenario S9c). Probing on the FITTED vector sees
+  // only this peak's own residual and accepts the reseed.
+  // 退化宽度键（纯洛伦兹/纯高斯极限）只有二阶效应，线性化的拟合看不见它；用两点
+  // 线探测判断数据是否需要它长回来，仅在确实降低 SSE 时采用。探测必须在拟合后
+  // 再跑一次：开拟合时残差可能被邻近不匹配的峰主导，导致该用的探测被否决，
+  // σ 被推到下限冻结（实测 S9c：R² 0.9912、峰宽偏窄 19%）。
+  const escapeDegenerateWidths = (pVec: Float64Array): number => {
+    let reseeded = 0
+    let sseRef: number | null = null
+    for (let li = 0; li < peakLayouts.length; li += 1) {
+      const layout = peakLayouts[li]
+      const widthLike = widthLikeOf[li]
+      let surviving = 0
+      for (let j = 0; j < layout.n; j += 1) {
+        if (widthLike[j]) surviving = Math.max(surviving, pVec[layout.indices[j]])
+      }
+      if (!(surviving >= span * WIDTH_DEGENERATE)) continue
+      for (let j = 0; j < layout.n; j += 1) {
+        const idx = layout.indices[j]
+        if (!widthLike[j] || fixedMask[idx] === 1) continue
+        const seed = pVec[idx]
+        if (!(seed < span * WIDTH_DEGENERATE)) continue
+        if (sseRef === null) sseRef = sseAt(pVec)
+        const reference: number = sseRef
+        let bestValue = seed
+        let bestSse: number = reference
+        for (const fraction of WIDTH_PROBE_FRACTIONS) {
+          const candidate = fraction * surviving
+          if (!(candidate < upper[idx])) continue
+          pVec[idx] = candidate
+          const sse = sseAt(pVec)
+          if (Number.isFinite(sse) && sse < bestSse * (1 - WIDTH_PROBE_GAIN)) {
+            bestSse = sse
+            bestValue = candidate
+          }
+        }
+        pVec[idx] = bestValue
+        if (bestValue !== seed) {
+          sseRef = bestSse
+          reseeded += 1
+        }
+      }
+    }
+    return reseeded
+  }
+  escapeDegenerateWidths(initial)
+  const softBox = buildSoftBox(initial)
+
   // Characteristic parameter scales for the numerical Jacobian.
   // Analytic-structure Jacobian: only the component that owns parameter j
   // changes, so its finite difference is evaluated over one peak (or the
@@ -553,53 +727,89 @@ export function runFitSync(req: FitRequest, hooks: FitRunHooks = {}): FitOutcome
     }
   }
 
-  const scales = new Float64Array(nParam)
-  for (let i = 0; i < nParam; i += 1) {
-    const v = Math.abs(initial[i])
-    let s = Math.max(v, 1e-9)
-    // Width-like parameters: use the span as a fallback when v is tiny.
-    if (lo[i] > 0) s = Math.max(s, span * 1e-6)
-    scales[i] = s
-  }
-
-  const fitter = levenbergMarquardt(
-    {
-      initial,
-      lower: lo,
-      upper: hi,
-      fixed: fixedMask,
-      residual: residualFn,
-      jacobianColumn,
-      n: m
-    },
-    {
-      maxIter: opts.maxIter,
-      convDigits: opts.convDigits,
-      robust: opts.robust,
-      sst,
-      sqrtW: sw,
-      control: hooks.control,
-      scales,
-      softBox,
-      onIter: (info) => {
-        if (!hooks.onIter) return
-        const params: number[] = new Array(freeOrder.length)
-        for (let i = 0; i < freeOrder.length; i += 1) params[i] = info.params[freeOrder[i]]
-        hooks.onIter({
-          jobId,
-          iter: info.iter,
-          chi2: info.chi2,
-          r2: info.r2,
-          viol: info.viol,
-          fnEval: info.fnEval,
-          params,
-          timeMs: info.timeMs
-        })
-      }
+  // Characteristic parameter scales are derived from whatever vector anchors
+  // the run (request values first pass, post-fit vector on the retry below).
+  const computeScales = (anchor: Float64Array): Float64Array => {
+    const out = new Float64Array(nParam)
+    for (let i = 0; i < nParam; i += 1) {
+      const v = Math.abs(anchor[i])
+      let s = Math.max(v, 1e-9)
+      // Width-like parameters: use the span as a fallback when v is tiny. The
+      // step must stay far above round-off amplification: a Voigt sigma at the
+      // registry floor next to a Lorentz width of 0.6 needs a derivative that is
+      // really ~0, not 1e-4 of noise (with span*1e-6 the step was 1.5e-10 and
+      // the noise column asked for sigma steps of +1730).
+      // 宽度类参数很小时用跨度作兜底尺度，保证数值微分步长远高于舍入噪声。
+      if (lo[i] > 0) s = Math.max(s, span * WIDTH_JACOBIAN_FALLBACK)
+      out[i] = s
     }
-  )
+    return out
+  }
+  const scales = computeScales(initial)
+
+  const runLM = (start: Float64Array, box: SoftBoxConstraint | null, scl: Float64Array, iterOffset: number) =>
+    levenbergMarquardt(
+      {
+        initial: start,
+        lower: lo,
+        upper: hi,
+        fixed: fixedMask,
+        residual: residualFn,
+        jacobianColumn,
+        n: m
+      },
+      {
+        maxIter: opts.maxIter,
+        convDigits: opts.convDigits,
+        robust: opts.robust,
+        sst,
+        sqrtW: sw,
+        control: hooks.control,
+        scales: scl,
+        softBox: box,
+        onIter: (info) => {
+          if (!hooks.onIter) return
+          const params: number[] = new Array(freeOrder.length)
+          for (let i = 0; i < freeOrder.length; i += 1) params[i] = info.params[freeOrder[i]]
+          hooks.onIter({
+            jobId,
+            // Monotone across the degenerate-width retry round: the second
+            // LM restarts its own counter, so shift it by the first round.
+            // 重试轮的 LM 计数器从零开始，加上第一轮迭代数保持遥测单调递增。
+            iter: info.iter + iterOffset,
+            chi2: info.chi2,
+            r2: info.r2,
+            viol: info.viol,
+            fnEval: info.fnEval,
+            params,
+            timeMs: info.timeMs
+          })
+        }
+      }
+    )
+
+  let fitter = runLM(initial, softBox, scales, 0)
 
   if (fitter.aborted) return fail(jobId, 'aborted')
+
+  // ------------------------------------------------------------------
+  // Degenerate-width retry (exactly ONE extra round, never a loop)
+  // ------------------------------------------------------------------
+  // If the fitted solution still holds a collapsed width, probe it again on
+  // the POST-FIT residual (see the escape closure above for why) and, when the
+  // probe reseeded something, refit once from the probed vector with box and
+  // scales re-anchored on it. A stopped (停止并保留) or aborted run is left as-is.
+  // 拟合后仍存在塌缩宽度时，在拟合后的残差上再探测一次；确有重播种才从该向量
+  // 追加恰好一轮拟合（软约束盒与 scales 按 retry 重建）。停止/中止的结果不动。
+  if (!fitter.stopped) {
+    const retry = fitter.p.slice()
+    if (escapeDegenerateWidths(retry) > 0) {
+      const firstIter = fitter.iterations
+      const retryFit = runLM(retry, buildSoftBox(retry), computeScales(retry), firstIter)
+      if (!retryFit.aborted) fitter = retryFit
+      // An aborted retry keeps the FIRST round's result (it is still valid).
+    }
+  }
 
   // ------------------------------------------------------------------
   // Assemble results over the full x range
